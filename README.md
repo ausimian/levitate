@@ -71,5 +71,7 @@ it.
 
 - Lean `v4.37.1`.
 - OpenSSL 3.5 or later, found through `pkg-config` (needed by culvert).
-- [plister](https://github.com/ausimian/plister), [domino](https://github.com/ausimian/domino)
-  and [culvert](https://github.com/ausimian/culvert) checked out next to this repository.
+
+Lake fetches [plister](https://github.com/ausimian/plister),
+[domino](https://github.com/ausimian/domino) and [culvert](https://github.com/ausimian/culvert),
+pinned to commits in `lakefile.lean`.
