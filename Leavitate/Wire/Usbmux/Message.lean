@@ -38,13 +38,20 @@ inductive Request where
   | connect (device : AttachmentId) (port : Port)
   deriving Repr
 
+/-- The request's `MessageType`. -/
+def Request.name : Request → String
+  | .listDevices => "ListDevices"
+  | .readPairRecord _ => "ReadPairRecord"
+  | .readBUID => "ReadBUID"
+  | .connect .. => "Connect"
+
 /-- The request as the plist usbmuxd expects. -/
 def Request.toPlist (client : ClientInfo) : Request → Plist
-  | .listDevices => base "ListDevices" #[]
-  | .readPairRecord udid => base "ReadPairRecord" #[("PairRecordID", .string udid.value)]
-  | .readBUID => base "ReadBUID" #[]
-  | .connect device port =>
-    base "Connect" #[("DeviceID", .int device.value), ("PortNumber", .int port.toWire.toNat)]
+  | r@(.listDevices) => base r.name #[]
+  | r@(.readPairRecord udid) => base r.name #[("PairRecordID", .string udid.value)]
+  | r@(.readBUID) => base r.name #[]
+  | r@(.connect device port) =>
+    base r.name #[("DeviceID", .int device.value), ("PortNumber", .int port.toWire.toNat)]
 where
   /-- The fields every request carries. -/
   base (messageType : String) (fields : Array (String × Plist)) : Plist :=
@@ -126,5 +133,47 @@ def decodeConnect (p : Plist) : Except Error Unit := do
   let kind : String ← field p "MessageType"
   unless kind == "Result" do throw (.protocol (.unexpectedReply s!"{kind} in reply to Connect"))
   checkResult p
+
+/-- Choose a USB-attached device: the one with `udid` if given, otherwise the only one. -/
+def selectDevice (entries : Array DeviceEntry) (udid : Option UDID) : Except Error DeviceEntry :=
+  let usb := entries.filter (·.connectionType == .usb)
+  match udid with
+  | some u =>
+    match usb.find? (·.udid == u) with
+    | some e => .ok e
+    | none => .error (.deviceNotFound (some u))
+  | none =>
+    if h : usb.size = 1 then .ok usb[0]
+    else if usb.isEmpty then .error (.deviceNotFound none)
+    else .error (.multipleDevices (usb.map (·.udid)))
+
+/-- The chosen device is one of the entries, attached by USB, with the requested UDID if one
+was given. -/
+theorem selectDevice_spec {entries : Array DeviceEntry} {udid : Option UDID} {e : DeviceEntry}
+    (h : selectDevice entries udid = .ok e) :
+    e ∈ entries ∧ e.connectionType = .usb ∧ ∀ u, udid = some u → e.udid = u := by
+  cases udid with
+  | some u =>
+    simp only [selectDevice] at h
+    cases hf : (entries.filter (·.connectionType == .usb)).find? (·.udid == u) with
+    | none => simp [hf] at h
+    | some x =>
+      simp only [hf, Except.ok.injEq] at h
+      subst h
+      have hmem := Array.mem_of_find?_eq_some hf
+      have hu := Array.find?_some hf
+      simp only [Array.mem_filter, beq_iff_eq] at hmem hu
+      exact ⟨hmem.1, hmem.2, fun u' hu' => by cases hu'; exact hu⟩
+  | none =>
+    simp only [selectDevice] at h
+    by_cases hs : (entries.filter (·.connectionType == .usb)).size = 1
+    · simp only [hs, ↓reduceDIte, Except.ok.injEq] at h
+      subst h
+      have hmem := Array.getElem_mem (xs := entries.filter (·.connectionType == .usb)) (i := 0)
+        (by omega)
+      simp only [Array.mem_filter, beq_iff_eq] at hmem
+      exact ⟨hmem.1, hmem.2, fun _ h => by cases h⟩
+    · simp only [hs, ↓reduceDIte] at h
+      split at h <;> cases h
 
 end Leavitate.Wire.Usbmux

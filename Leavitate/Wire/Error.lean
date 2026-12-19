@@ -2,6 +2,7 @@ module
 
 public import Plister
 public import Leavitate.Wire.Frame
+public import Leavitate.Wire.Ids
 
 /-!
 # Errors
@@ -140,6 +141,14 @@ inductive Error where
   | lockdown (e : LockdownError)
   /-- A reply broke the protocol. -/
   | protocol (e : ProtocolError)
+  /-- An operation did not finish in time. -/
+  | timeout (operation : String)
+  /-- No attached USB device matches: the requested UDID, or any device if none was given. -/
+  | deviceNotFound (udid : Option UDID)
+  /-- Several USB devices are attached and none was chosen. -/
+  | multipleDevices (udids : Array UDID)
+  /-- An operation was used out of order, such as a usbmuxd client after `connect`. -/
+  | invalidState (detail : String)
 
 instance : ToString Error where
   toString
@@ -147,5 +156,10 @@ instance : ToString Error where
     | .usbmux r => s!"usbmuxd: {repr r}"
     | .lockdown e => s!"lockdown: {e}"
     | .protocol e => s!"protocol: {e}"
+    | .timeout op => s!"timed out: {op}"
+    | .deviceNotFound none => "no USB device attached"
+    | .deviceNotFound (some u) => s!"device {u} is not attached by USB"
+    | .multipleDevices us => s!"several USB devices attached; choose one of {us.toList.map (·.value)}"
+    | .invalidState d => s!"invalid state: {d}"
 
 end Leavitate
