@@ -51,10 +51,16 @@ The host daemon that multiplexes byte streams to attached devices and
 stores pair records.
 _Avoid_: muxer, mux
 
+**Socket**:
+A reliable, ordered byte stream that levitate reads and writes without
+knowing what carries it: a connection, a TLS session over another socket,
+or a TCP connection. Services are written over sockets.
+_Avoid_: transport, channel
+
 **Connection**:
-A byte stream from the host to one port on a device, tunnelled through
+A socket from the host to one port on a device, tunnelled through
 usbmuxd.
-_Avoid_: socket, channel, tunnel
+_Avoid_: channel, tunnel
 
 **Lockdown**:
 The device-side service on port 62078 that answers property queries,

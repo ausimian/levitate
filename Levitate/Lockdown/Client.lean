@@ -53,10 +53,6 @@ structure Client (s : SessionState) where
   udid : UDID
   /-- The connection's stream: plaintext, or TLS once a session asked for it. -/
   stream : Stream
-  /-- Close the connection. -/
-  closeTransport : IO Unit
-  /-- The underlying socket, to switch to TLS. -/
-  socket : Domino.Socket.Client
   /-- Why this client can no longer be used, if it cannot. -/
   retired : IO.Ref (Option String)
   /-- The session, if there is one. -/
@@ -64,11 +60,18 @@ structure Client (s : SessionState) where
 
 namespace Client
 
+/-- A client over a stream to lockdown, whatever socket carries it. -/
+def ofStream (config : Config) (udid : UDID) (stream : Stream) : IO (Client .plain) := do
+  return { config, udid, stream, retired := ← IO.mkRef none, sessionData := () }
+
 /-- A client over a connection to lockdown. -/
 def ofConnection (config : Config) (udid : UDID) (conn : Usbmux.Connection) :
-    IO (Client .plain) := do
-  return { config, udid, stream := conn.stream, closeTransport := conn.close,
-           socket := conn.socket, retired := ← IO.mkRef none, sessionData := () }
+    IO (Client .plain) :=
+  ofStream config udid conn.stream
+
+/-- Close the connection. -/
+def closeTransport (c : Client s) : IO Unit :=
+  c.stream.close
 
 /-- Connect to lockdown on a USB-attached device: the one with `udid` if given, otherwise the
 only one. -/
@@ -137,12 +140,12 @@ def startSession (c : Client .plain) (record : PairRecord) : LevitateM (Client .
     credential := some { certificate := record.hostCertificate, privateKey := record.hostPrivateKey }
     handshakeTimeoutMs := c.config.handshakeTimeoutMs }
   let tls ← try
-      transport (Culvert.Stream.upgrade c.socket tlsConfig (initialCiphertext := early))
+      transport (c.stream.socket.upgrade tlsConfig (initialCiphertext := early))
     catch e =>
       c.closeTransport
       throw e
-  return { c with stream := ← Stream.ofTls tls, closeTransport := tls.close,
-                  retired := ← IO.mkRef none, sessionData := info.sessionId }
+  return { c with stream := ← Stream.ofSocket tls, retired := ← IO.mkRef none,
+                  sessionData := info.sessionId }
 
 /-- The session's identifier. -/
 def sessionId (c : Client .session) : String := c.sessionData
