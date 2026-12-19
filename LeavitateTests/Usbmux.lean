@@ -24,7 +24,8 @@ def errOf : Except Error α → Option String
   | .error e => some (toString e)
   | .ok _ => none
 
-private def frame (tag : UInt32) (p : Plist) : ByteArray :=
+/-- A usbmuxd reply frame carrying `p`. -/
+def frame (tag : UInt32) (p : Plist) : ByteArray :=
   match (toXml p).toOption.bind fun body =>
       (framing.encode { version := 1, messageType := 8, tag } body).toOption with
   | some b => b
@@ -33,7 +34,8 @@ private def frame (tag : UInt32) (p : Plist) : ByteArray :=
 /-- How the fake usbmuxd answers a request: the bytes to send back, or `none` to stay silent. -/
 abbrev Responder := Header → Plist → Option ByteArray
 
-private partial def serveClient (client : Domino.Socket.Client) (respond : Responder) : Async Unit := do
+/-- Serve one usbmuxd connection, answering with `respond`. -/
+partial def serveClient (client : Domino.Socket.Client) (respond : Responder) : Async Unit := do
   let stream ← Stream.ofSocket client
   let rec loop : LeavitateM Unit := do
     let (h, payload) ← stream.readFrame framing
@@ -42,28 +44,35 @@ private partial def serveClient (client : Domino.Socket.Client) (respond : Respo
     loop
   discard loop.run
 
-private partial def acceptLoop (server : Domino.Socket.Server) (respond : Responder) : Async Unit := do
+private partial def acceptLoop (server : Domino.Socket.Server)
+    (serve : Domino.Socket.Client → Async Unit) : Async Unit := do
   let client ← server.accept
-  background (t := AsyncTask) (serveClient client respond)
-  acceptLoop server respond
+  background (t := AsyncTask) (serve client)
+  acceptLoop server serve
 
-/-- Run `f` against a fake usbmuxd that answers with `respond`. -/
-def withFake (respond : Responder) (f : Usbmux.Config → LeavitateM α) : IO (Except Error α) := do
+/-- Run `f` with the path of a socket whose connections are served by `serve`. -/
+def withServer (serve : Domino.Socket.Client → Async Unit) (f : System.FilePath → IO α) : IO α := do
   let path : System.FilePath := s!"/tmp/leavitate-test-{← IO.rand 0 1000000000}.sock"
   let server ← Domino.Socket.Server.mk
   server.bind path
   server.listen 8
-  Async.block (background (t := AsyncTask) (try acceptLoop server respond catch _ => pure ()))
-  try runM (f { socketPath := path, timeoutMs := 300 }) finally server.close
+  Async.block (background (t := AsyncTask) (try acceptLoop server serve catch _ => pure ()))
+  try f path finally server.close
 
-private def messageType (p : Plist) : String :=
+/-- Run `f` against a fake usbmuxd that answers with `respond`. -/
+def withFake (respond : Responder) (f : Usbmux.Config → LeavitateM α) : IO (Except Error α) :=
+  withServer (serveClient · respond) fun path => runM (f { socketPath := path, timeoutMs := 300 })
+
+/-- A usbmuxd request's message type. -/
+def messageType (p : Plist) : String :=
   (p.getAs? (α := String) "MessageType").toOption.getD ""
 
 private def deviceList : Plist := .dict #[("DeviceList", .array #[
   .dict #[("DeviceID", .int 7), ("Properties", .dict #[("ConnectionType", .string "USB"),
     ("SerialNumber", .string "00000000-0000000000000001")])]])]
 
-private def result (n : Int) : Plist := .dict #[("MessageType", .string "Result"), ("Number", .int n)]
+/-- A usbmuxd `Result` reply. -/
+def result (n : Int) : Plist := .dict #[("MessageType", .string "Result"), ("Number", .int n)]
 
 /-- A well-behaved fake: lists one device and accepts connections to any port but 1. -/
 def goodResponder : Responder := fun h p =>
@@ -121,7 +130,9 @@ def client : TestM Unit := do
   let r ← withFake goodResponder fun cfg => Usbmux.readPairRecord ⟨"x"⟩ cfg
   checkEq "no pair record" (errOf r) (some "device x has not trusted this computer: no pair record")
   let r ← runM (Usbmux.listDevices { socketPath := "/nonexistent/usbmuxd" })
-  check "missing usbmuxd is a transport error" ((errOf r).any (·.startsWith "transport:"))
+  check "missing usbmuxd is unreachable"
+    ((errOf r).any (·.startsWith "cannot reach usbmuxd at /nonexistent/usbmuxd: no such file"))
+    (toString (errOf r))
 
 /-- Choosing a device. -/
 def selection : TestM Unit := do

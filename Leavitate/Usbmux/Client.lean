@@ -52,11 +52,14 @@ structure Client where
 
 namespace Client
 
-/-- Connect to usbmuxd. -/
+/-- Connect to usbmuxd. A socket that cannot be connected to is `usbmuxdUnreachable`. -/
 def «open» (config : Config := {}) : LeavitateM Client := do
   let socket ← Domino.Socket.Client.mk
   withDeadline config.timeoutMs "connecting to usbmuxd" socket.close do
-    transport (socket.connect config.socketPath)
+    tryCatchThe IO.Error (liftM (socket.connect config.socketPath)) fun e => do
+      socket.close
+      -- The first line only: the rest names a file, which is empty for a socket.
+      throw (.usbmuxdUnreachable config.socketPath.toString ((toString e).splitOn "\n").head!)
   return { config, socket, stream := ← Stream.ofSocket socket, nextTag := ← IO.mkRef 1,
            retired := ← IO.mkRef none }
 
