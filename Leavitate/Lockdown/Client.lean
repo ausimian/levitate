@@ -27,6 +27,9 @@ structure Config where
   timeoutMs : UInt32 := 10000
   /-- The deadline for the TLS handshake, in milliseconds. -/
   handshakeTimeoutMs : UInt32 := 10000
+  /-- Accept a session the device does not encrypt. Sessions are refused without TLS unless
+  this is set; it exists for tests against a fake lockdown. -/
+  allowPlaintextSession : Bool := false
   deriving Inhabited
 
 /-- Whether a lockdown connection has a session. -/
@@ -116,15 +119,18 @@ def summary (c : Client s) : LeavitateM DeviceSummary := do
     | some v => DeviceSummary.ofPlist v
     | none => DeviceSummary.ofPlist (.dict #[])
 
-/-- Start a session authenticated by `record`. This client is retired; use the one returned. If
-the device asks for TLS, the connection switches to it, pinning the device's certificate and
-presenting the host's. -/
+/-- Start a session authenticated by `record`. This client is retired; use the one returned. The
+connection switches to TLS, pinning the device's certificate and presenting the host's. A device
+that does not ask for TLS is refused unless the config allows plaintext sessions. -/
 def startSession (c : Client .plain) (record : PairRecord) : LeavitateM (Client .session) := do
   let reply ← c.request (.startSession record.hostId record.systemBUID)
   let info ← liftExcept (decodeStartSession reply)
   c.retired.set (some "startSession")
   if !info.enableSSL then
-    return { c with retired := ← IO.mkRef none, sessionData := info.sessionId }
+    if c.config.allowPlaintextSession then
+      return { c with retired := ← IO.mkRef none, sessionData := info.sessionId }
+    c.closeTransport
+    throw (.protocol (.unexpectedReply "StartSession did not enable TLS"))
   let early ← c.stream.takeBuffered
   let tlsConfig : Culvert.ClientConfig := {
     server := .pinned record.deviceCertificate
@@ -151,17 +157,25 @@ def stopSession (c : Client .session) : LeavitateM Unit := do
 end Client
 
 /-- Connect to a device, start a session with its pair record, run `f`, then stop the session.
-The device is the one with `udid` if given, otherwise the only one attached by USB. -/
+The device is the one with `udid` if given, otherwise the only one attached by USB. The
+connection is closed however this ends; stopping the session is best effort, so a failure to
+stop does not discard `f`'s result. -/
 def withSession (f : Client .session → LeavitateM α) (udid : Option UDID := none)
     (source : PairRecordSource := .usbmuxd) (config : Config := {}) : LeavitateM α := do
   let plain ← Client.connect udid config
+  -- The session runs over the plain client's socket, so close it only if starting fails.
+  let started ← IO.mkRef false
   let session ← try
-      plain.startSession (← source.load plain.udid)
-    catch e =>
-      plain.close
-      throw e
-  let result ← try f session catch e => do session.close; throw e
-  session.stopSession
-  return result
+      let s ← plain.startSession (← source.load plain.udid config.usbmux)
+      started.set true
+      pure s
+    finally
+      unless ← started.get do plain.close
+  try
+    let result ← f session
+    tryCatch session.stopSession fun _ => pure ()
+    return result
+  finally
+    session.close
 
 end Leavitate.Lockdown

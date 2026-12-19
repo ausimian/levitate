@@ -53,7 +53,7 @@ end PairRecord
 /-- Where to find a device's pair record. -/
 inductive PairRecordSource where
   /-- Ask usbmuxd, which needs no special permissions. -/
-  | usbmuxd (config : Usbmux.Config := {})
+  | usbmuxd
   /-- Read `<UDID>.plist` from a directory, by default where usbmuxd keeps them. Reading
   usbmuxd's own directory usually needs root. -/
   | directory (path : System.FilePath := PairRecord.defaultDirectory)
@@ -61,12 +61,29 @@ inductive PairRecordSource where
   | file (path : System.FilePath)
   deriving Inhabited
 
-/-- Load the pair record for a device. -/
-def PairRecordSource.load (source : PairRecordSource) (udid : UDID) : LeavitateM PairRecord := do
+/-- Read a pair record file; a missing file means the device is not paired. -/
+private def readRecordFile (udid : UDID) (path : System.FilePath) : LeavitateM ByteArray :=
+  tryCatchThe IO.Error (liftM (IO.FS.readBinFile path)) fun
+    | .noFileOrDirectory .. => throw (.notPaired udid)
+    | e => throw (.transport e)
+
+/-- Whether a UDID can name a file in a directory: nonempty, not `.` or `..`, and free of path
+separators and NUL. -/
+def UDID.isFileName (udid : UDID) : Bool :=
+  !udid.value.isEmpty && udid.value != "." && udid.value != ".." &&
+    udid.value.all fun c => c != '/' && c != '\\' && c != '\x00'
+
+/-- Load the pair record for a device, asking usbmuxd through `usbmux` if the source is
+usbmuxd. -/
+def PairRecordSource.load (source : PairRecordSource) (udid : UDID)
+    (usbmux : Usbmux.Config := {}) : LeavitateM PairRecord := do
   let bytes ← match source with
-    | .usbmuxd config => Usbmux.readPairRecord udid config
-    | .directory dir => transport (liftM (IO.FS.readBinFile (dir / s!"{udid.value}.plist")))
-    | .file path => transport (liftM (IO.FS.readBinFile path))
+    | .usbmuxd => Usbmux.readPairRecord udid usbmux
+    | .directory dir =>
+      unless udid.isFileName do
+        throw (.invalidArgument s!"UDID {repr udid.value} cannot name a pair record file")
+      readRecordFile udid (dir / s!"{udid.value}.plist")
+    | .file path => readRecordFile udid path
   liftExcept (PairRecord.ofBytes bytes)
 
 end Leavitate

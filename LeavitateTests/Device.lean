@@ -60,6 +60,28 @@ def all : TestM Unit := do
       capacity.any fun | .int n => n > 0 | _ => false))
   checkEq "TLS session reads protected values" r.toOption (some (true, true, true))
   if r.toOption.isNone then IO.eprintln s!"   {errOf r}"
+  let r ← runM do
+    let record ← PairRecordSource.usbmuxd.load udid
+    let c ← Lockdown.Client.connect (some udid)
+    let pinned ← tryCatch (do discard (c.startSession { record with deviceCertificate := record.hostCertificate }); pure none)
+      (fun e => pure (some (toString e)))
+    let after ← tryCatch (do discard c.queryType; pure none) (fun e => pure (some (toString e)))
+    c.close
+    return (pinned.isSome, after)
+  checkEq "wrong pinned certificate fails the handshake and closes" (r.toOption.map (·.1)) (some true)
+  check "client is retired after the failed handshake"
+    (r.toOption.any fun (_, after) => after.any (·.startsWith "invalid state:")) (toString (r.toOption.map (·.2)))
+  let r ← runM do
+    let record ← PairRecordSource.usbmuxd.load udid
+    let c ← Lockdown.Client.connect (some udid)
+    let wrongHost ← tryCatch (do discard (c.startSession { record with hostId := "00000000-0000-0000-0000-000000000000" }); pure none)
+      (fun e => pure (some (toString e)))
+    let after ← c.queryType
+    c.close
+    return (wrongHost, after)
+  checkEq "unknown host is refused and the client stays usable" r.toOption
+    (some (some "lockdown: InvalidHostID", "com.apple.mobile.lockdown"))
+  if r.toOption.isNone then IO.eprintln s!"   {errOf r}"
   let r ← runM (Usbmux.connect (some udid) ⟨1⟩)
   checkEq "closed port is refused" (errOf r) (some "usbmuxd: Leavitate.UsbmuxResult.connectionRefused")
 

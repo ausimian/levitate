@@ -44,7 +44,10 @@ def pairRecords : TestM Unit := do
     let r ← runM ((PairRecordSource.file (dir / "0000-0001.plist")).load ⟨"ignored"⟩)
     checkEq "pair record from a file" (r.toOption.map (·.systemBUID)) (some "BUID")
     let r ← runM ((PairRecordSource.directory dir).load ⟨"missing"⟩)
-    check "missing pair record file" ((errOf r).any (·.startsWith "transport:"))
+    checkEq "missing pair record file" (errOf r)
+      (some "device missing has not trusted this computer: no pair record")
+    let r ← runM ((PairRecordSource.directory dir).load ⟨"../0000-0001"⟩)
+    check "UDID with a path separator" ((errOf r).any (·.startsWith "invalid argument:"))
   finally
     IO.FS.removeDirAll dir
 
@@ -77,7 +80,7 @@ def withFake (respond : Responder) (f : Client .plain → LeavitateM α) : IO (E
       let (_, peer) ← transport (Async.concurrently (socket.connect path) server.accept)
       transport (background (t := AsyncTask) (serve peer respond))
       let conn : Usbmux.Connection := { socket, stream := ← Stream.ofSocket socket }
-      f (← Client.ofConnection { timeoutMs := 300 } ⟨"fake"⟩ conn)
+      f (← Client.ofConnection { timeoutMs := 300, allowPlaintextSession := true } ⟨"fake"⟩ conn)
   finally
     server.close
 
@@ -125,6 +128,14 @@ def client : TestM Unit := do
     some "invalid state: lockdown client used after close"))
   let r ← withFake goodResponder fun c => c.startSession { record with hostId := "OTHER" }
   checkEq "unknown host" (errOf r) (some "lockdown: InvalidHostID")
+  let r ← withFake goodResponder fun c => do
+    let strict := { c with config := { c.config with allowPlaintextSession := false } }
+    let s ← tryCatch (do discard (strict.startSession record); pure none)
+      (fun e => pure (some (toString e)))
+    let after ← tryCatch (do discard c.queryType; pure none) (fun e => pure (some (toString e)))
+    return (s, after.isSome)
+  checkEq "plaintext session refused by default" r.toOption
+    (some (some "protocol: unexpected reply: StartSession did not enable TLS", true))
   let r ← withFake (fun _ => none) fun c => c.queryType
   checkEq "silent lockdown times out" (errOf r) (some "timed out: lockdown QueryType")
   let r ← withFake (fun _ => some (.dict #[("Request", .string "GetValue")])) fun c =>
