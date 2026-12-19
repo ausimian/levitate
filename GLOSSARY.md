@@ -79,3 +79,20 @@ _Avoid_: namespace, category
 **Service**:
 A device-side endpoint started via lockdown and reached on its own port.
 _Avoid_: daemon, endpoint
+
+## Device events
+
+**Device Event**:
+A device being attached to or detached from the host, named by its UDID
+and attachment ID.
+_Avoid_: notification, attach message
+
+**Listener**:
+A usbmuxd connection that `Listen` has turned into a stream of device
+events.
+_Avoid_: watcher, monitor
+
+**Subscription**:
+One consumer's stream of device events from a listener. It starts with
+an attach event for each device attached when it subscribed.
+_Avoid_: observer, callback, handler

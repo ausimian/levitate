@@ -46,8 +46,8 @@ structure Client where
   stream : Stream
   /-- The tag of the next request. -/
   nextTag : IO.Ref UInt32
-  /-- Why the client can no longer be used: its socket was handed to a `Connection`, or a
-  request failed in a way that leaves the stream out of step. -/
+  /-- Why the client can no longer be used: its socket was handed on by `connect` or `listen`,
+  or a request failed in a way that leaves the stream out of step. -/
   retired : IO.Ref (Option String)
 
 namespace Client
@@ -63,9 +63,12 @@ def «open» (config : Config := {}) : LeavitateM Client := do
   return { config, socket, stream := ← Stream.ofSocket socket, nextTag := ← IO.mkRef 1,
            retired := ← IO.mkRef none }
 
-/-- Close the client. Does nothing once `connect` has handed the socket on. -/
+/-- The `retired` reasons under which the socket belongs to something else. -/
+def handedOn : List String := ["connect", "listen"]
+
+/-- Close the client. Does nothing once `connect` or `listen` has handed the socket on. -/
 def close (c : Client) : IO Unit := do
-  if (← c.retired.get) != some "connect" then c.socket.close
+  unless (← c.retired.get).any handedOn.contains do c.socket.close
 
 /-- Send a request and read the reply with the same tag. A transport, protocol or timeout
 failure closes the client, since its stream may be out of step. -/
