@@ -122,9 +122,12 @@ def start (socket : Domino.Socket.Client) (stream : Stream) : LeavitateM Listene
   let outcome ← @IO.Promise.new _ ⟨.ok ()⟩
   transport <| background (t := AsyncTask) do
     let result ← try (readEvents stream registry).run catch e => pure (.error (.transport e))
+    -- Before `finish` wakes the subscribers: one that calls `close` on seeing the end must not
+    -- turn a failure into success.
+    let result := if ← closing.get then .ok () else result
     Registry.finish registry
     try socket.close catch _ => pure ()
-    outcome.resolve (if ← closing.get then .ok () else result)
+    outcome.resolve result
   return { socket, registry, closing, outcome }
 
 /-- Subscribe to device events. The first events are an attach for each device attached now,
@@ -147,7 +150,8 @@ def withSubscription (l : Listener) (f : Subscription → LeavitateM α) : Leavi
   let s ← l.subscribe
   try f s finally s.unsubscribe
 
-/-- Stop listening: every subscription ends, and `wait` succeeds. -/
+/-- Stop listening: every subscription ends, and `wait` succeeds unless usbmuxd's stream had
+already failed. -/
 def close (l : Listener) : IO Unit := do
   l.closing.set true
   Registry.finish l.registry
