@@ -39,6 +39,11 @@ private def xml (s : String) : Plist :=
   | .ok p => p
   | .error e => panic! s!"bad fixture: {e}"
 
+private def enc {Meta : Type} (F : Framing Meta) (m : Meta) (payload : ByteArray) : ByteArray :=
+  match F.encode m payload with
+  | .ok b => b
+  | .error e => panic! s!"cannot encode test frame: {repr e}"
+
 private def plistDoc (body : String) : String :=
   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">" ++ body ++ "</plist>"
 
@@ -50,7 +55,7 @@ def framing : TestM Unit := do
   checkEq "lockdown header bytes" (Lockdown.header () 300).data.toList
     ((bytes [0, 0, 1, 44]).data.toList)
   let payload := "hello".toUTF8
-  let frame := Usbmux.framing.encode h payload
+  let frame := enc Usbmux.framing h payload
   checkEq "usbmux round trip" ((frameOf (Usbmux.framing.step (frame ++ bytes [9]))).map
       fun (m, p, r) => (m, p.data.toList, r.data.toList))
     (some (h, payload.data.toList, [9]))
@@ -63,12 +68,16 @@ def framing : TestM Unit := do
   checkEq "usbmux oversize"
     (errorOf (Usbmux.framing.step (bytes [16, 0, 32, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0])))
     (some (.tooLarge (2 * 1024 * 1024) Usbmux.maxPayload))
+  checkEq "encode refuses oversize payload"
+    (match Usbmux.framing.encode h (ByteArray.mk (Array.replicate (Usbmux.maxPayload + 1) 0)) with
+     | .error e => some e | .ok _ => none)
+    (some (.tooLarge (Usbmux.maxPayload + 1) Usbmux.maxPayload))
   checkEq "lockdown oversize from four bytes"
     (errorOf (Lockdown.framing.step (bytes [0, 0x90, 0, 0])))
     (some (.tooLarge 0x900000 Lockdown.maxPayload))
   -- Two frames split one byte at a time: the first comes back, and nothing after it is lost.
-  let second := Lockdown.framing.encode () "second".toUTF8
-  let stream := Lockdown.framing.encode () "first".toUTF8 ++ second
+  let second := enc Lockdown.framing () "second".toUTF8
+  let stream := enc Lockdown.framing () "first".toUTF8 ++ second
   let chunks := stream.data.toList.map fun b => ByteArray.mk #[b]
   let (res, left) := Id.run ((Lockdown.framing.readFrame Framing.recvList .empty).run chunks)
   match res with
@@ -152,10 +161,53 @@ def lockdown : TestM Unit := do
             buildVersion := none, uniqueDeviceId := none })
   checkEq "unknown lockdown error" (LockdownError.ofString "NewInIOS99") (.other "NewInIOS99")
 
+/-- A random string mixing ASCII, XML metacharacters and non-ASCII characters. -/
+private def randomString : IO String := do
+  let alphabet := "abcXYZ019 <>&'\"\t-_.:é漢😀".toList.toArray
+  let n ← IO.rand 0 24
+  let mut s := ""
+  for _ in [0:n] do
+    s := s.push alphabet[← IO.rand 0 (alphabet.size - 1)]!
+  return s
+
+/-- Lockdown requests with random labels, domains and keys survive framing and XML: the frame
+decodes, and the plist carries the same fields. -/
+def requestProperties : TestM Unit := do
+  let mut ok := true
+  for _ in [0:200] do
+    let label ← randomString
+    let domain ← (do if (← IO.rand 0 1) == 0 then pure none else some <$> randomString)
+    let key ← (do if (← IO.rand 0 1) == 0 then pure none else some <$> randomString)
+    let req := Lockdown.Request.getValue domain key
+    let back : Option Plist := do
+      let bytes ← (req.encode label).toOption
+      let .ok (.frame () payload rest) := Lockdown.framing.step bytes | none
+      guard rest.isEmpty
+      (decode payload).toOption
+    if back != some (req.toPlist label) then
+      ok := false
+      IO.eprintln s!"request did not round-trip: {repr req} with label {repr label}"
+  check "random lockdown requests round-trip" ok
+  let mut ok2 := true
+  for _ in [0:200] do
+    let udid ← randomString
+    let tag ← IO.rand 0 1000
+    let req := Usbmux.Request.readPairRecord ⟨udid⟩
+    let back : Option (Usbmux.Header × Plist) := do
+      let bytes ← (req.encode {} tag.toUInt32).toOption
+      let .ok (.frame h payload _) := Usbmux.framing.step bytes | none
+      let p ← (Usbmux.decodeReply h payload).toOption
+      pure (h, p)
+    if back.map (·.1.tag) != some tag.toUInt32 ||
+        (back.bind fun (_, p) => (p.getAs? (α := String) "PairRecordID").toOption) != some udid then
+      ok2 := false
+  check "random usbmux requests round-trip" ok2
+
 /-- All wire tests. -/
 def all : TestM Unit := do
   framing
   usbmux
   lockdown
+  requestProperties
 
 end LeavitateTests.Wire
