@@ -1,0 +1,49 @@
+module
+
+public import Leavitate.Usbmux
+public import LeavitateTests.Harness
+public import LeavitateTests.Usbmux
+
+/-!
+# Device tests
+
+Run only when `LEAVITATE_DEVICE_UDID` names a trusted device attached by USB, or is `auto` to use
+the only one attached. Nothing these tests read from the device is printed.
+-/
+
+public section
+
+namespace LeavitateTests.Device
+
+open Leavitate Leavitate.Wire LeavitateTests.Usbmux Plister
+
+/-- Tests against the real usbmuxd and the device named by `LEAVITATE_DEVICE_UDID`. -/
+def all : TestM Unit := do
+  let some udid := (← IO.getEnv "LEAVITATE_DEVICE_UDID") | do
+    IO.println "device tests skipped: LEAVITATE_DEVICE_UDID is not set"
+  let udid : UDID ← if udid == "auto" then
+      match ← runM (do liftExcept (Wire.Usbmux.selectDevice (← Usbmux.listDevices) none)) with
+      | .ok d => pure d.udid
+      | .error e => do check "select the attached device" false (toString e); return
+    else pure ⟨udid⟩
+  let r ← runM (Usbmux.listDevices)
+  check "device is listed by USB" (r.toOption.any fun ds =>
+    ds.any fun d => d.udid == udid && d.connectionType == .usb) (toString (errOf r))
+  let r ← runM (Usbmux.readPairRecord udid)
+  check "pair record has a HostID" (r.toOption.any fun bytes =>
+    (decode bytes).toOption.any fun p => (p.getAs? (α := String) "HostID").toOption.isSome)
+    (toString (errOf r))
+  let r ← runM (Usbmux.withClient {} (·.readBUID))
+  check "BUID" (r.toOption.any (!·.isEmpty)) (toString (errOf r))
+  let r ← runM do
+    let (_, conn) ← Usbmux.connect (some udid) Port.lockdown
+    try
+      conn.stream.send (← liftExcept (Lockdown.Request.queryType.encode "leavitate-test"))
+      let ((), payload) ← conn.stream.readFrame Lockdown.framing
+      liftExcept (Lockdown.decodeQueryType (← liftExcept (Lockdown.decodeReply .queryType payload)))
+    finally conn.close
+  checkEq "lockdown answers QueryType through usbmuxd" r.toOption (some "com.apple.mobile.lockdown")
+  let r ← runM (Usbmux.connect (some udid) ⟨1⟩)
+  checkEq "closed port is refused" (errOf r) (some "usbmuxd: Leavitate.UsbmuxResult.connectionRefused")
+
+end LeavitateTests.Device
