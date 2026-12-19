@@ -33,6 +33,9 @@ def all : TestM Unit := do
   check "pair record has a HostID" (r.toOption.any fun bytes =>
     (decode bytes).toOption.any fun p => (p.getAs? (α := String) "HostID").toOption.isSome)
     (toString (errOf r))
+  let r ← runM (Usbmux.readPairRecord ⟨"00000000-0000000000000000"⟩)
+  checkEq "unpaired device" (errOf r)
+    (some "device 00000000-0000000000000000 has not trusted this computer: no pair record")
   let r ← runM (Usbmux.withClient {} (·.readBUID))
   check "BUID" (r.toOption.any (!·.isEmpty)) (toString (errOf r))
   let r ← runM do

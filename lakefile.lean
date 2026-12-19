@@ -24,9 +24,10 @@ lean_lib LeavitateWire where
 lean_lib LeavitateUsbmux where
   roots := #[`Leavitate.Usbmux]
   globs := #[.andSubmodules `Leavitate.Usbmux]
-  -- Not precompiled: Lake loads this package's precompiled libraries before its dependencies'
-  -- (domino, culvert), so one that takes the address of a culvert function fails to load while
-  -- elaborating its dependents. Executables link everything statically regardless.
+  -- Not precompiled: with it, elaborating `Leavitate.Lockdown` failed to load this library
+  -- (`symbol not found` for a culvert function). The suspected cause is that Lake loads this
+  -- package's precompiled libraries before its dependencies'. Executables link everything
+  -- statically regardless; only `#eval` of this library from another module is affected.
 
 /-- The lockdown client: properties and sessions over a connection. -/
 @[default_target]

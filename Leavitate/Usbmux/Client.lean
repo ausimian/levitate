@@ -46,8 +46,9 @@ structure Client where
   stream : Stream
   /-- The tag of the next request. -/
   nextTag : IO.Ref UInt32
-  /-- Set once `connect` has handed the socket to a `Connection`. -/
-  consumed : IO.Ref Bool
+  /-- Why the client can no longer be used: its socket was handed to a `Connection`, or a
+  request failed in a way that leaves the stream out of step. -/
+  retired : IO.Ref (Option String)
 
 namespace Client
 
@@ -57,24 +58,33 @@ def «open» (config : Config := {}) : LeavitateM Client := do
   withDeadline config.timeoutMs "connecting to usbmuxd" socket.close do
     transport (socket.connect config.socketPath)
   return { config, socket, stream := ← Stream.ofSocket socket, nextTag := ← IO.mkRef 1,
-           consumed := ← IO.mkRef false }
+           retired := ← IO.mkRef none }
 
 /-- Close the client. Does nothing once `connect` has handed the socket on. -/
 def close (c : Client) : IO Unit := do
-  unless ← c.consumed.get do c.socket.close
+  if (← c.retired.get) != some "connect" then c.socket.close
 
-/-- Send a request and read the reply with the same tag. -/
+/-- Send a request and read the reply with the same tag. A transport, protocol or timeout
+failure closes the client, since its stream may be out of step. -/
 def request (c : Client) (req : Request) : LeavitateM Plister.Plist := do
-  if ← c.consumed.get then
-    throw (.invalidState "usbmuxd client used after connect")
+  if let some why ← c.retired.get then
+    throw (.invalidState s!"usbmuxd client used after {why}")
   let tag ← c.nextTag.modifyGet fun t => (t, t + 1)
   let bytes ← liftExcept (req.encode c.config.client tag)
-  withDeadline c.config.timeoutMs s!"usbmuxd {req.name}" c.socket.close do
-    c.stream.send bytes
-    let (h, payload) ← c.stream.readFrame framing
-    unless h.tag == tag do
-      throw (.protocol (.unexpectedReply s!"usbmuxd reply tag {h.tag} for request tag {tag}"))
-    liftExcept (decodeReply h payload)
+  try
+    withDeadline c.config.timeoutMs s!"usbmuxd {req.name}" c.socket.close do
+      c.stream.send bytes
+      let (h, payload) ← c.stream.readFrame framing
+      unless h.tag == tag do
+        throw (.protocol (.unexpectedReply s!"usbmuxd reply tag {h.tag} for request tag {tag}"))
+      liftExcept (decodeReply h payload)
+  catch e =>
+    match e with
+    | .transport _ | .protocol _ | .timeout _ =>
+      c.retired.set (some "a failed request")
+      c.socket.close
+    | _ => pure ()
+    throw e
 
 /-- The attached devices. -/
 def listDevices (c : Client) : LeavitateM (Array DeviceEntry) := do
@@ -82,7 +92,11 @@ def listDevices (c : Client) : LeavitateM (Array DeviceEntry) := do
 
 /-- The bytes of the pair record usbmuxd stores for a device. -/
 def readPairRecord (c : Client) (udid : UDID) : LeavitateM ByteArray := do
-  liftExcept (decodePairRecordData (← c.request (.readPairRecord udid)))
+  try
+    liftExcept (decodePairRecordData (← c.request (.readPairRecord udid)))
+  catch
+    | .usbmux .badDevice => throw (.notPaired udid)
+    | e => throw e
 
 /-- The identifier of this usbmuxd installation. -/
 def readBUID (c : Client) : LeavitateM String := do
@@ -92,7 +106,7 @@ def readBUID (c : Client) : LeavitateM String := do
 cannot be used afterwards. -/
 def connect (c : Client) (device : AttachmentId) (port : Port) : LeavitateM Connection := do
   liftExcept (decodeConnect (← c.request (.connect device port)))
-  c.consumed.set true
+  c.retired.set (some "connect")
   return { socket := c.socket, stream := c.stream }
 
 end Client

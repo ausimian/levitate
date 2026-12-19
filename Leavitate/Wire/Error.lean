@@ -147,6 +147,8 @@ inductive Error where
   | deviceNotFound (udid : Option UDID)
   /-- Several USB devices are attached and none was chosen. -/
   | multipleDevices (udids : Array UDID)
+  /-- usbmuxd has no pair record for the device: it has not trusted this host. -/
+  | notPaired (udid : UDID)
   /-- An operation was used out of order, such as a usbmuxd client after `connect`. -/
   | invalidState (detail : String)
 
@@ -160,6 +162,7 @@ instance : ToString Error where
     | .deviceNotFound none => "no USB device attached"
     | .deviceNotFound (some u) => s!"device {u} is not attached by USB"
     | .multipleDevices us => s!"several USB devices attached; choose one of {us.toList.map (·.value)}"
+    | .notPaired u => s!"device {u} has not trusted this computer: no pair record"
     | .invalidState d => s!"invalid state: {d}"
 
 end Leavitate

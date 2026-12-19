@@ -76,6 +76,7 @@ def goodResponder : Responder := fun h p =>
     else
       -- The device's first bytes arrive in the same write as usbmuxd's reply.
       some (frame h.tag (result 0) ++ "LEFT".toUTF8)
+  | "ReadPairRecord" => some (frame h.tag (result 2))
   | _ => some (frame h.tag (result 1))
 
 /-- The client against fake usbmuxd servers. -/
@@ -88,6 +89,15 @@ def client : TestM Unit := do
     let b ← c.listDevices
     return (a, b.size)
   checkEq "several requests on one client" r.toOption (some ("B", 1))
+  let r ← withFake (fun h _ => some (frame (h.tag + 1) deviceList)) fun cfg =>
+    Usbmux.withClient cfg fun c => do
+      let attempt : LeavitateM (Option String) :=
+        tryCatch (do discard c.listDevices; pure none) (fun e => pure (some (toString e)))
+      let first ← attempt
+      let second ← attempt
+      return (first, second)
+  checkEq "client retired after a failed request" (r.toOption.map (·.2))
+    (some (some "invalid state: usbmuxd client used after a failed request"))
   let r ← withFake (fun h _ => some (frame (h.tag + 1) deviceList)) fun cfg => Usbmux.listDevices cfg
   check "reply with the wrong tag" ((errOf r).any (·.startsWith "protocol: unexpected reply: usbmuxd reply tag"))
     (toString (errOf r))
@@ -108,6 +118,8 @@ def client : TestM Unit := do
     try c.listDevices finally conn.close
   checkEq "client unusable after connect" (errOf r)
     (some "invalid state: usbmuxd client used after connect")
+  let r ← withFake goodResponder fun cfg => Usbmux.readPairRecord ⟨"x"⟩ cfg
+  checkEq "no pair record" (errOf r) (some "device x has not trusted this computer: no pair record")
   let r ← runM (Usbmux.listDevices { socketPath := "/nonexistent/usbmuxd" })
   check "missing usbmuxd is a transport error" ((errOf r).any (·.startsWith "transport:"))
 
