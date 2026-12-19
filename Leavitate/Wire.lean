@@ -8,6 +8,7 @@ public import Leavitate.Wire.Error
 public import Leavitate.Wire.Plist
 public import Leavitate.Wire.Usbmux.Framing
 public import Leavitate.Wire.Usbmux.Message
+public import Leavitate.Wire.Usbmux.Tracker
 public import Leavitate.Wire.Lockdown.Framing
 public import Leavitate.Wire.Lockdown.Message
 

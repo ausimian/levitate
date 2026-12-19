@@ -132,6 +132,42 @@ def usbmux : TestM Unit := do
   checkEq "pair record data" ((Usbmux.decodePairRecordData (xml (plistDoc
     "<dict><key>PairRecordData</key><data>AAEC</data></dict>"))).toOption.map (·.data.toList))
     (some [0, 1, 2])
+  checkEq "listen ok" (Usbmux.decodeListen (result 0)).toOption (some ())
+  checkEq "listen refused" (errOf (Usbmux.decodeListen (result 1)))
+    (some "usbmuxd: Leavitate.UsbmuxResult.badCommand")
+  let event (body : String) := Usbmux.decodeEvent (xml (plistDoc s!"<dict>{body}</dict>"))
+  let attached := event "<key>MessageType</key><string>Attached</string>
+    <key>DeviceID</key><integer>26</integer><key>Properties</key><dict>
+    <key>ConnectionType</key><string>USB</string>
+    <key>SerialNumber</key><string>00000000-0000000000000001</string></dict>"
+  let e26 : Usbmux.DeviceEntry :=
+    { attachmentId := ⟨26⟩, udid := ⟨"00000000-0000000000000001"⟩, connectionType := .usb }
+  checkEq "attached event" attached.toOption (some (some (.attached e26)))
+  checkEq "detached event" (event "<key>MessageType</key><string>Detached</string>
+    <key>DeviceID</key><integer>26</integer>").toOption (some (some (.detached ⟨26⟩)))
+  checkEq "paired event is ignored" (event "<key>MessageType</key><string>Paired</string>
+    <key>DeviceID</key><integer>26</integer>").toOption (some none)
+  check "attached event without properties" ((errOf (event
+    "<key>MessageType</key><string>Attached</string><key>DeviceID</key><integer>26</integer>")).any
+    (·.startsWith "protocol: unexpected reply: Properties"))
+  check "event without a message type"
+    ((errOf (event "<key>DeviceID</key><integer>26</integer>")).isSome)
+
+/-- Tracking attached devices. -/
+def tracker : TestM Unit := do
+  let e (id : Nat) (u : String) : Usbmux.DeviceEntry :=
+    { attachmentId := ⟨id⟩, udid := ⟨u⟩, connectionType := .usb }
+  let run (raws : List Usbmux.RawEvent) : Usbmux.Tracker × Array Usbmux.DeviceEvent :=
+    raws.foldl (init := ({}, #[])) fun (t, out) raw =>
+      let (t', ev) := t.apply raw
+      (t', match ev with | some ev => out.push ev | none => out)
+  let (t, out) := run [.attached (e 1 "a"), .attached (e 2 "b"), .detached ⟨1⟩, .detached ⟨9⟩]
+  checkEq "detach filled in, unknown detach dropped" out
+    #[.attached (e 1 "a"), .attached (e 2 "b"), .detached (e 1 "a")]
+  checkEq "snapshot after detach" t.snapshot #[.attached (e 2 "b")]
+  let (t, out) := run [.attached (e 1 "a"), .attached (e 2 "b"), .attached (e 1 "c")]
+  checkEq "repeated attach is passed on" out.size 3
+  checkEq "repeated attach replaces the entry" t.snapshot #[.attached (e 2 "b"), .attached (e 1 "c")]
 
 /-- Lockdown requests and replies. -/
 def lockdown : TestM Unit := do
@@ -207,6 +243,7 @@ def requestProperties : TestM Unit := do
 def all : TestM Unit := do
   framing
   usbmux
+  tracker
   lockdown
   requestProperties
 

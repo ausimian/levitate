@@ -36,6 +36,8 @@ inductive Request where
   | readBUID
   /-- Turn this connection into a byte stream to a port on a device. -/
   | connect (device : AttachmentId) (port : Port)
+  /-- Turn this connection into a stream of attach and detach messages. -/
+  | listen
   deriving Repr
 
 /-- The request's `MessageType`. -/
@@ -44,6 +46,7 @@ def Request.name : Request → String
   | .readPairRecord _ => "ReadPairRecord"
   | .readBUID => "ReadBUID"
   | .connect .. => "Connect"
+  | .listen => "Listen"
 
 /-- The request as the plist usbmuxd expects. -/
 def Request.toPlist (client : ClientInfo) : Request → Plist
@@ -52,6 +55,7 @@ def Request.toPlist (client : ClientInfo) : Request → Plist
   | r@(.readBUID) => base r.name #[]
   | r@(.connect device port) =>
     base r.name #[("DeviceID", .int device.value), ("PortNumber", .int port.toWire.toNat)]
+  | r@(.listen) => base r.name #[]
 where
   /-- The fields every request carries. -/
   base (messageType : String) (fields : Array (String × Plist)) : Plist :=
@@ -128,11 +132,39 @@ def decodeBUID (p : Plist) : Except Error String := do
   checkResult p
   field p "BUID"
 
-/-- Read a `Connect` reply: a `Result` with `Number` 0 on success. -/
-def decodeConnect (p : Plist) : Except Error Unit := do
+/-- Read a reply that is only a `Result`, with `Number` 0 on success, to the request named
+`request`. -/
+def decodeResult (request : String) (p : Plist) : Except Error Unit := do
   let kind : String ← field p "MessageType"
-  unless kind == "Result" do throw (.protocol (.unexpectedReply s!"{kind} in reply to Connect"))
+  unless kind == "Result" do throw (.protocol (.unexpectedReply s!"{kind} in reply to {request}"))
   checkResult p
+
+/-- Read a `Connect` reply: a `Result` with `Number` 0 on success. -/
+def decodeConnect : Plist → Except Error Unit :=
+  decodeResult "Connect"
+
+/-- Read a `Listen` reply: a `Result` with `Number` 0 on success. -/
+def decodeListen : Plist → Except Error Unit :=
+  decodeResult "Listen"
+
+/-- A message usbmuxd sends on a connection after `Listen`, as it names the device. -/
+inductive RawEvent where
+  /-- A device was attached, or was already attached when listening began. -/
+  | attached (entry : DeviceEntry)
+  /-- The device with this attachment ID was detached. -/
+  | detached (id : AttachmentId)
+  deriving DecidableEq, Repr
+
+/-- Read a message sent after `Listen`: `none` for the kinds leavitate ignores, such as
+`Paired`. -/
+def decodeEvent (p : Plist) : Except Error (Option RawEvent) := do
+  let kind : String ← field p "MessageType"
+  match kind with
+  | "Attached" => return some (.attached (← DeviceEntry.ofPlist p))
+  | "Detached" =>
+    let id : Nat ← field p "DeviceID"
+    return some (.detached ⟨id⟩)
+  | _ => return none
 
 /-- Choose a USB-attached device: the one with `udid` if given, otherwise the only one. -/
 def selectDevice (entries : Array DeviceEntry) (udid : Option UDID) : Except Error DeviceEntry :=
