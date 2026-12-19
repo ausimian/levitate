@@ -1,6 +1,8 @@
 module
 
 public import Leavitate.Usbmux
+public import Leavitate.Lockdown.PairRecord
+public import Leavitate.Lockdown.Client
 
 /-!
 # Leavitate.Lockdown

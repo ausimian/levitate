@@ -33,6 +33,7 @@ lean_lib LeavitateUsbmux where
 @[default_target]
 lean_lib LeavitateLockdown where
   roots := #[`Leavitate.Lockdown]
+  globs := #[.andSubmodules `Leavitate.Lockdown]
   -- Not precompiled, for the reason given for `LeavitateUsbmux`.
 
 /-- The `leavitate` command-line tool. -/
