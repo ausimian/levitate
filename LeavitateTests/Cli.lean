@@ -3,6 +3,7 @@ module
 public import Leavitate.Cli
 public import LeavitateTests.Harness
 public import LeavitateTests.Usbmux
+public import LeavitateTests.Listener
 public import LeavitateTests.Lockdown
 
 /-!
@@ -11,15 +12,17 @@ public import LeavitateTests.Lockdown
 Argument parsing; the commands in-process against a fake usbmuxd that answers as lockdown after
 `Connect`; and the built `leavitate` binary, run as a child process. The fake never asks for TLS,
 so `info` runs in-process with plaintext sessions allowed; the binary refuses them, and runs
-`info` only against a real device, in `LeavitateTests.Device`.
+`info` only against a real device, in `LeavitateTests.Device`. `listen` runs in-process until
+the fake closes the connection, and as the binary until it is sent a signal.
 -/
 
 public section
 
 namespace LeavitateTests.Cli
 
-open Std.Async Leavitate Leavitate.Cli Leavitate.Wire Plister
-open LeavitateTests.Usbmux (withServer)
+open Std Std.Async Leavitate Leavitate.Cli Leavitate.Wire Plister
+open LeavitateTests.Usbmux (withServer result)
+open LeavitateTests.Listener (attached message push endScript serveListen)
 
 private def parseError (args : List String) : Option String :=
   match parse args with
@@ -51,6 +54,9 @@ def parsing : TestM Unit := do
   parses ["help", "list"] .help
   parses ["list", "--help"] .help
   parses ["info", "--key", "K", "-h"] .help
+  parses ["listen"] (.listen none none)
+  parses ["listen", "--udid", "U", "--socket", "/s"] (.listen (some ⟨"U"⟩) (some "/s"))
+  fails ["listen", "--key", "K"] "unknown option --key"
 
 /-- How the fake device's lockdown answers. -/
 abbrev LockdownResponder := Lockdown.Responder
@@ -120,10 +126,63 @@ def inProcess : TestM Unit := do
   checkEq "info refuses a plaintext session" o
     { exitCode := 1, stderr := "leavitate: protocol: unexpected reply: StartSession did not enable TLS\n" }
 
-/-- Run the built `leavitate` binary, which sits beside the test driver. -/
+/-- Run `listen` with `args` in-process against a fake usbmuxd that sends `first`, then `rest`
+once the first line is printed, then closes the connection. The outcome, and what was printed. -/
+def listenInProcess (args : List String) (first rest : List Plist) : IO (Outcome × String) := do
+  let script ← CloseableChannel.new
+  push script first
+  let printed ← IO.mkRef ""
+  let emit (line : String) : IO Unit := do
+    if (← printed.modifyGet fun s => (s, s ++ line)).isEmpty then
+      push script rest
+      endScript script
+  try
+    let o ← withServer (serveListen (result 0) script) fun path =>
+      execute (["listen", "--socket", path.toString] ++ args) fakeConfig emit
+    return (o, ← printed.get)
+  finally endScript script
+
+/-- `listen`, run in-process. -/
+def listening : TestM Unit := do
+  let (o, printed) ← listenInProcess [] [attached 7 "a"]
+    [attached 8 "b" "Network", attached 9 "c", message "Detached" 7]
+  checkEq "listen prints USB devices as they come and go" printed
+    "attached\t7\ta\nattached\t9\tc\ndetached\t7\ta\n"
+  checkEq "listen fails when usbmuxd closes" o
+    { exitCode := 1, stderr := "leavitate: protocol: unexpected end of stream\n" }
+  let (_, printed) ← listenInProcess ["--udid", "a"] [attached 9 "c", attached 7 "a"]
+    [message "Detached" 9, message "Detached" 7]
+  checkEq "listen --udid prints only that device" printed "attached\t7\ta\ndetached\t7\ta\n"
+
+/-- The built `leavitate` binary, which sits beside the test driver. -/
+def binaryPath : IO System.FilePath :=
+  return (← IO.appPath).parent.getD "." / "leavitate"
+
+/-- Run the built `leavitate` binary. -/
 def runBinary (args : List String) : IO IO.Process.Output := do
-  let bin := (← IO.appPath).parent.getD "." / "leavitate"
-  IO.Process.output { cmd := bin.toString, args := args.toArray }
+  IO.Process.output { cmd := (← binaryPath).toString, args := args.toArray }
+
+/-- Run the binary's `listen` with `args`, read its first line, then send it `signal`, such as
+`INT`. The first line, the exit code and standard error. A binary that prints nothing is killed
+after ten seconds instead of hanging the suite. -/
+def listenThenSignal (args : List String) (signal : String) : IO (String × UInt32 × String) := do
+  let bin ← binaryPath
+  let child ← IO.Process.spawn {
+    cmd := bin.toString
+    args := ("listen" :: args).toArray
+    stdout := .piped
+    stderr := .piped }
+  let done ← IO.mkRef false
+  discard <| IO.asTask do
+    IO.sleep 10000
+    unless ← done.get do child.kill
+  -- Once a line is printed, the binary is listening for signals.
+  let line ← child.stdout.getLine
+  discard (IO.Process.output { cmd := "kill", args := #[s!"-{signal}", toString child.pid] })
+  let stderr ← child.stderr.readToEnd
+  let code ← child.wait
+  done.set true
+  return (line, code, stderr)
 
 /-- The built binary: what goes to standard output and error, and the exit code. -/
 def binary : TestM Unit := do
@@ -139,11 +198,20 @@ def binary : TestM Unit := do
     runBinary ["list", "--socket", path.toString]
   check "binary list" (o.exitCode == 0 && o.stderr.isEmpty &&
     (o.stdout.splitOn "<string>00000000-0000000000000001</string>").length == 2) o.stderr
+  for signal in ["INT", "TERM"] do
+    let script ← CloseableChannel.new
+    push script [attached 7 "a"]
+    let r ← try
+        withServer (serveListen (result 0) script) fun path =>
+          listenThenSignal ["--socket", path.toString] signal
+      finally endScript script
+    checkEq s!"binary listen until SIG{signal}" r ("attached\t7\ta\n", 0, "")
 
 /-- All CLI tests. -/
 def all : TestM Unit := do
   parsing
   inProcess
+  listening
   binary
 
 end LeavitateTests.Cli

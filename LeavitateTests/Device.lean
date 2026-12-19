@@ -3,6 +3,7 @@ module
 public import Leavitate.Lockdown
 public import LeavitateTests.Harness
 public import LeavitateTests.Usbmux
+public import LeavitateTests.Listener
 public import LeavitateTests.Cli
 
 /-!
@@ -83,12 +84,28 @@ def all : TestM Unit := do
   checkEq "unknown host is refused and the client stays usable" r.toOption
     (some (some "lockdown: InvalidHostID", "com.apple.mobile.lockdown"))
   if r.toOption.isNone then IO.eprintln s!"   {errOf r}"
+  let r ← runM (Usbmux.withListener {} fun l => l.withSubscription fun s => do
+    -- The device's attach comes in the snapshot, among any other devices'.
+    let mut found := false
+    for _ in [0:16] do
+      match ← LeavitateTests.Listener.next s with
+      | some e =>
+        if e.endsWith s!" {udid.value}" && e.startsWith "attached " then
+          found := true
+          break
+      | none => break
+    return found)
+  checkEq "listener reports the device attached" r.toOption (some true)
+  if r.toOption.isNone then IO.eprintln s!"   {errOf r}"
   let r ← runM (Usbmux.connect (some udid) ⟨1⟩)
   checkEq "closed port is refused" (errOf r) (some "usbmuxd: Leavitate.UsbmuxResult.connectionRefused")
   -- The binary's output is the device's data: check its shape, never print it.
   let o ← LeavitateTests.Cli.runBinary ["list"]
   check "binary lists the device" (o.exitCode == 0 && o.stderr.isEmpty &&
     (o.stdout.splitOn s!"<string>{udid.value}</string>").length == 2) o.stderr
+  let (line, code, stderr) ← LeavitateTests.Cli.listenThenSignal ["--udid", udid.value] "INT"
+  check "binary listen prints the device, then stops on SIGINT" (line.startsWith "attached\t" &&
+    line.endsWith s!"\t{udid.value}\n" && code == 0 && stderr.isEmpty) stderr
   let o ← LeavitateTests.Cli.runBinary ["info", "--udid", udid.value, "--key", "ProductVersion"]
   check "binary reads a property in a TLS session" (o.exitCode == 0 && o.stderr.isEmpty &&
     (o.stdout.splitOn "<string>").length == 2 && o.stdout.endsWith "</plist>\n") o.stderr

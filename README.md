@@ -7,7 +7,8 @@ device properties.
 ## Layout
 
 - `Leavitate.Wire`: pure usbmux and lockdown codecs, with proofs about framing.
-- `Leavitate.Usbmux`: the usbmuxd client and connections tunnelled through it.
+- `Leavitate.Usbmux`: the usbmuxd client, connections tunnelled through it, and listeners for
+  devices being attached and detached.
 - `Leavitate.Lockdown`: the lockdown client.
 - `leavitate`: the command-line tool.
 
@@ -18,6 +19,7 @@ See [GLOSSARY.md](GLOSSARY.md) for the domain language and [docs/adr](docs/adr) 
 ```
 leavitate list [--socket PATH]
 leavitate info [--udid UDID] [--domain DOMAIN] [--key KEY] [--socket PATH]
+leavitate listen [--udid UDID] [--socket PATH]
 leavitate help
 ```
 
@@ -28,6 +30,35 @@ socket, `/var/run/usbmuxd` by default.
 
 Results are XML plists on standard output, and errors go to standard error. The exit code is 0 on
 success, 1 when the command fails and 2 when the arguments are wrong.
+
+`listen` prints a line as each device is attached or detached by USB, starting with the devices
+already attached, until it receives SIGINT or SIGTERM:
+
+```
+attached	3	00008101-000000000000001E
+detached	3	00008101-000000000000001E
+```
+
+The fields are separated by tabs: the event, the attachment ID and the UDID. With `--udid`, only
+that device's events are printed, and `listen` waits quietly until it is attached. It exits with 0
+on a signal and 1 if usbmuxd closes the connection.
+
+## Listening from Lean
+
+```lean
+Usbmux.withListener {} fun l => l.withSubscription fun s => do
+  while true do
+    match ← s.recv with
+    | some (.attached e) => IO.println s!"attached {e.udid}"
+    | some (.detached e) => IO.println s!"detached {e.udid}"
+    | none => break
+```
+
+A subscription starts with an attach event for each device attached now, then receives live
+events until `unsubscribe`, or until the listener is closed or usbmuxd ends its stream; `wait`
+then gives the reason. Subscribers pull events from their own channel instead of registering
+callbacks, so nothing can form a reference cycle with the listener: see
+[ADR 0004](docs/adr/0004-subscriptions-are-pull-channels.md).
 
 ## Tests
 
