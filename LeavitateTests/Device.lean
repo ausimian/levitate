@@ -3,6 +3,7 @@ module
 public import Leavitate.Lockdown
 public import LeavitateTests.Harness
 public import LeavitateTests.Usbmux
+public import LeavitateTests.Cli
 
 /-!
 # Device tests
@@ -84,5 +85,19 @@ def all : TestM Unit := do
   if r.toOption.isNone then IO.eprintln s!"   {errOf r}"
   let r ← runM (Usbmux.connect (some udid) ⟨1⟩)
   checkEq "closed port is refused" (errOf r) (some "usbmuxd: Leavitate.UsbmuxResult.connectionRefused")
+  -- The binary's output is the device's data: check its shape, never print it.
+  let o ← LeavitateTests.Cli.runBinary ["list"]
+  check "binary lists the device" (o.exitCode == 0 && o.stderr.isEmpty &&
+    (o.stdout.splitOn s!"<string>{udid.value}</string>").length == 2) o.stderr
+  let o ← LeavitateTests.Cli.runBinary ["info", "--udid", udid.value, "--key", "ProductVersion"]
+  check "binary reads a property in a TLS session" (o.exitCode == 0 && o.stderr.isEmpty &&
+    (o.stdout.splitOn "<string>").length == 2 && o.stdout.endsWith "</plist>\n") o.stderr
+  let o ← LeavitateTests.Cli.runBinary
+    ["info", "--udid", udid.value, "--domain", "com.apple.disk_usage", "--key", "TotalDiskCapacity"]
+  check "binary reads a session-only property" (o.exitCode == 0 &&
+    (o.stdout.splitOn "<integer>").length == 2) o.stderr
+  let o ← LeavitateTests.Cli.runBinary ["info", "--udid", udid.value, "--key", "NoSuchKeyAtAll"]
+  checkEq "binary reports a missing key" (o.exitCode, o.stdout, o.stderr)
+    (1, "", "leavitate: lockdown: MissingValue\n")
 
 end LeavitateTests.Device

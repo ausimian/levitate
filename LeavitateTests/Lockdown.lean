@@ -23,7 +23,8 @@ def fakeRecord : Plist := .dict #[
   ("HostCertificate", .data "host-cert".toUTF8), ("HostPrivateKey", .data "secret-key".toUTF8),
   ("DeviceCertificate", .data "device-cert".toUTF8), ("EscrowBag", .data "bag".toUTF8)]
 
-private def bytesOf (p : Plist) : ByteArray :=
+/-- A plist in binary form. -/
+def bytesOf (p : Plist) : ByteArray :=
   (encodeBinary p).toOption.getD .empty
 
 /-- Pair records. -/
@@ -57,8 +58,8 @@ abbrev Responder := Plist → Option Plist
 private def reply (req : Plist) (fields : Array (String × Plist)) : Plist :=
   .dict (#[("Request", (req.getAs? (α := Plist) "Request").toOption.getD (.string "?"))] ++ fields)
 
-private partial def serve (client : Domino.Socket.Client) (respond : Responder) : Async Unit := do
-  let stream ← Stream.ofSocket client
+/-- Answer lockdown requests on `stream` with `respond` until it closes. -/
+partial def serveStream (stream : Stream) (respond : Responder) : LeavitateM Unit := do
   let rec loop : LeavitateM Unit := do
     let ((), payload) ← stream.readFrame Lockdown.framing
     let p ← liftExcept (Wire.ofBytes payload)
@@ -66,7 +67,10 @@ private partial def serve (client : Domino.Socket.Client) (respond : Responder) 
       let body ← liftExcept (toXml r)
       stream.send (← liftExcept ((Lockdown.framing.encode () body).mapError fun e => Error.protocol (.frame e)))
     loop
-  discard loop.run
+  loop
+
+private def serve (client : Domino.Socket.Client) (respond : Responder) : Async Unit := do
+  discard (serveStream (← Stream.ofSocket client) respond).run
 
 /-- Run `f` with a client connected to a fake lockdown that answers with `respond`. -/
 def withFake (respond : Responder) (f : Client .plain → LeavitateM α) : IO (Except Error α) := do
