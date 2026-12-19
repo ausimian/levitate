@@ -23,13 +23,16 @@ lean_lib LeavitateWire where
 @[default_target]
 lean_lib LeavitateUsbmux where
   roots := #[`Leavitate.Usbmux]
-  precompileModules := true
+  globs := #[.andSubmodules `Leavitate.Usbmux]
+  -- Not precompiled: Lake loads this package's precompiled libraries before its dependencies'
+  -- (domino, culvert), so one that takes the address of a culvert function fails to load while
+  -- elaborating its dependents. Executables link everything statically regardless.
 
 /-- The lockdown client: properties and sessions over a connection. -/
 @[default_target]
 lean_lib LeavitateLockdown where
   roots := #[`Leavitate.Lockdown]
-  precompileModules := true
+  -- Not precompiled, for the reason given for `LeavitateUsbmux`.
 
 /-- The `leavitate` command-line tool. -/
 @[default_target]

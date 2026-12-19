@@ -1,8 +1,9 @@
 module
 
 public import Leavitate.Wire
-public import Domino
-public import Culvert
+public import Leavitate.Usbmux.Monad
+public import Leavitate.Usbmux.Stream
+public import Leavitate.Usbmux.Client
 
 /-!
 # Leavitate.Usbmux
