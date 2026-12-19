@@ -317,6 +317,47 @@ def http2 : TestM Unit := do
   checkEq "frame longer than the limit"
     (errorOf (Http2.framing.step (bytes [0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 1]))) none
 
+/-- Bytes written in hex. -/
+private def hex (s : String) : ByteArray := Id.run do
+  let digit (c : Char) : Nat := if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
+  let cs := s.toList.toArray
+  let mut out := ByteArray.empty
+  for i in [0:cs.size / 2] do
+    out := out.push (digit cs[2 * i]! * 16 + digit cs[2 * i + 1]!).toUInt8
+  return out
+
+/-- Bytes captured from a reference implementation's encoder, so that these codecs are checked
+against one written separately. That encoder writes a dictionary's keys in sorted order, so the
+dictionaries here list their keys sorted. -/
+def referenceFixtures : TestM Unit := do
+  let same (name : String) (actual : Except String ByteArray) (expected : String) : TestM Unit :=
+    checkEq name (actual.toOption.map (·.data.toList)) (some (hex expected).data.toList)
+  let msg (flags : UInt32) (id : UInt64) (body : Option Xpc.Value) : Xpc.Message :=
+    { flags, messageId := id, body }
+  same "reference: k/v dict" (msg 0x101 1 (some (.dict #[("k", .string "v")]))).encode
+    "920bb0290101000024000000000000000100000000000000423713420500000000f0000014000000010000006b000000009000000200000076000000"
+  same "reference: file-open message" (msg 0x201 0 none).encode
+    "920bb0290102000000000000000000000000000000000000"
+  same "reference: init-handshake message" (msg 0x400001 0 none).encode
+    "920bb0290100400000000000000000000000000000000000"
+  same "reference: empty dict" (msg 0x1 0 (some (.dict #[]))).encode
+    "920bb0290100000014000000000000000000000000000000423713420500000000f000000400000000000000"
+  same "reference: client handshake" (msg 0x101 1 (some (.dict #[
+      ("MessageType", .string "Handshake"), ("MessagingProtocolVersion", .uint64 7),
+      ("Properties", .dict #[("RemoteXPCVersionFlags", .uint64 0x0100000000000006),
+        ("SensitivePropertiesVisible", .bool true)]),
+      ("Services", .dict #[]), ("UUID", .uuid ⟨(List.replicate 16 (0xab : UInt8)).toArray⟩)]))).encode
+    "920bb02901010000f0000000000000000100000000000000423713420500000000f00000e0000000050000004d6573736167655479706500009000000a00000048616e647368616b650000004d6573736167696e6750726f746f636f6c56657273696f6e0000000000400000070000000000000050726f70657274696573000000f000004c0000000200000052656d6f746558504356657273696f6e466c61677300000000400000060000000000000153656e73697469766550726f7065727469657356697369626c650000002000000100000053657276696365730000000000f000000400000000000000555549440000000000a00000abababababababababababababababab"
+  same "reference: mixed values" (msg 0x10101 2 (some (.dict #[
+      ("a", .array #[.int64 1, .uint64 2, .string "x"]), ("b", .data (bytes [1, 2, 3])),
+      ("c", .int64 (-5)), ("d", .double 3.25), ("e", .null), ("f", .bool false)]))).encode
+    "920bb029010101008c000000000000000200000000000000423713420500000000f000007c000000060000006100000000e000002400000003000000003000000100000000000000004000000200000000000000009000000200000078000000620000000080000003000000010203006300000000300000fbffffffffffffff64000000005000000000000000000a406500000000100000660000000020000000000000"
+  same "reference: SETTINGS" (.ok (Http2.settingsFrame [(4, 1048576), (3, 100)]))
+    "00000c040000000000000400100000000300000064"
+  same "reference: WINDOW_UPDATE" (.ok (Http2.windowUpdateFrame 0 983041)) "000004080000000000000f0001"
+  same "reference: HEADERS" (.ok (Http2.headersFrame 1)) "000000010400000001"
+  same "reference: DATA" (.ok (Http2.dataFrames 3 "abc".toUTF8 16384)) "000003000000000003616263"
+
 /-- XPC messages and values. -/
 def xpc : TestM Unit := do
   let kv : Xpc.Message := { flags := 0x101, messageId := 1, body := some (.dict #[("k", .string "v")]) }
@@ -403,5 +444,6 @@ def all : TestM Unit := do
   cdTunnel
   http2
   xpc
+  referenceFixtures
 
 end LevitateTests.Wire
