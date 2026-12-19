@@ -36,6 +36,12 @@ lean_lib LeavitateLockdown where
   globs := #[.andSubmodules `Leavitate.Lockdown]
   -- Not precompiled, for the reason given for `LeavitateUsbmux`.
 
+/-- The command-line tool's parsing and commands, kept apart from `Main` to be tested. -/
+@[default_target]
+lean_lib LeavitateCli where
+  roots := #[`Leavitate.Cli]
+  -- Not precompiled, for the reason given for `LeavitateUsbmux`.
+
 /-- The `leavitate` command-line tool. -/
 @[default_target]
 lean_exe leavitate where
@@ -48,3 +54,5 @@ lean_lib LeavitateTests where
 @[test_driver]
 lean_exe «leavitate-tests» where
   root := `LeavitateTests.Main
+  -- The CLI tests run the built `leavitate` binary.
+  needs := #[leavitate]

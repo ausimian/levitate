@@ -1,9 +1,10 @@
 module
 
-import Leavitate.Lockdown
+import Leavitate.Cli
 
 /-- Entry point of the `leavitate` command-line tool. -/
-public def main (_args : List String) : IO UInt32 := do
-  IO.eprintln "usage: leavitate list | info [--udid U] [--domain D] [--key K]"
-  IO.eprintln "leavitate: not implemented yet"
-  return 2
+public def main (args : List String) : IO UInt32 := do
+  let outcome ← try Leavitate.Cli.execute args finally Domino.shutdown
+  IO.print outcome.stdout
+  IO.eprint outcome.stderr
+  return outcome.exitCode
