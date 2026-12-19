@@ -23,6 +23,11 @@ The numeric handle usbmuxd assigns to a device while it is attached; it is
 not a device's identity and changes on every re-attach.
 _Avoid_: device ID, DeviceID, handle
 
+**Connection Type**:
+How a device is attached to the host: by cable (USB) or over the network. One host can see
+several devices, each with its own connection type.
+_Avoid_: transport, link
+
 ## Trust
 
 **Pair Record**:

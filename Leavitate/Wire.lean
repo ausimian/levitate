@@ -3,6 +3,13 @@ module
 public import Plister
 public import Leavitate.Wire.Bytes
 public import Leavitate.Wire.Frame
+public import Leavitate.Wire.Ids
+public import Leavitate.Wire.Error
+public import Leavitate.Wire.Plist
+public import Leavitate.Wire.Usbmux.Framing
+public import Leavitate.Wire.Usbmux.Message
+public import Leavitate.Wire.Lockdown.Framing
+public import Leavitate.Wire.Lockdown.Message
 
 /-!
 # Leavitate.Wire
