@@ -12,6 +12,8 @@ public import Levitate.Wire.Usbmux.Tracker
 public import Levitate.Wire.Lockdown.Framing
 public import Levitate.Wire.Lockdown.Message
 public import Levitate.Wire.CDTunnel
+public import Levitate.Wire.Http2
+public import Levitate.Wire.Xpc
 
 /-!
 # Levitate.Wire

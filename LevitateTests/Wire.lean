@@ -282,6 +282,75 @@ def cdTunnel : TestM Unit := do
     ok := ok && out.map (·.data) == #[a.data, b.data, c.data] && buf.isEmpty
   check "split is independent of chunking" ok
 
+/-- Every frame `step` takes off `buf`, in order, and the bytes left. -/
+private partial def frames {Meta : Type} (F : Framing Meta) (buf : ByteArray)
+    (acc : Array (Meta × ByteArray) := #[]) : Array (Meta × ByteArray) × ByteArray :=
+  match F.step buf with
+  | .ok (.frame m p rest) => frames F rest (acc.push (m, p))
+  | _ => (acc, buf)
+
+/-- HTTP/2 frames. -/
+def http2 : TestM Unit := do
+  checkEq "SETTINGS frame" (Http2.settingsFrame [(4, 1048576), (3, 100)]).data.toList
+    [0, 0, 12, 4, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0, 0, 0, 3, 0, 0, 0, 100]
+  checkEq "SETTINGS ack" Http2.settingsAck.data.toList [0, 0, 0, 4, 1, 0, 0, 0, 0]
+  checkEq "WINDOW_UPDATE" (Http2.windowUpdateFrame 0 983041).data.toList
+    [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0x0f, 0, 1]
+  checkEq "empty HEADERS" (Http2.headersFrame 3).data.toList [0, 0, 0, 1, 4, 0, 0, 0, 3]
+  checkEq "decode SETTINGS"
+    (Http2.decodeSettings (bytes [0, 5, 0, 0, 0x40, 0, 0, 3, 0, 0, 0, 7])).toOption
+    (some [(5, 16384), (3, 7)])
+  check "SETTINGS of a bad length" ((Http2.decodeSettings (bytes [0, 5, 0])) matches .error _)
+  let payload := ByteArray.mk ((List.range 40000).map (·.toUInt8)).toArray
+  let (fs, rest) := frames Http2.framing (Http2.dataFrames 1 payload 16384)
+  checkEq "DATA split at the frame size" (fs.map fun (h, p) => (h.type, h.streamId, p.size))
+    #[(0, 1, 16384), (0, 1, 16384), (0, 1, 7232)]
+  let joined := fs.foldl (fun (acc : ByteArray) (x : Http2.FrameHeader × ByteArray) => acc ++ x.2)
+    ByteArray.empty
+  checkEq "DATA reassembles" (joined.data == payload.data && rest.isEmpty) true
+  let reserved := frameOf (Http2.framing.step (bytes [0, 0, 0, 0, 0, 0x80, 0, 0, 5]))
+  checkEq "reserved stream bit dropped" (reserved.map fun (h, _) => h.streamId) (some (5 : UInt32))
+  checkEq "padded DATA" ((Http2.dataPayload { type := 0, flags := 8, rawStream := 1 }
+    (bytes [3, 97, 98, 99, 0, 0, 0])).toOption.map (·.data.toList)) (some [97, 98, 99])
+  check "padding beyond the payload"
+    ((Http2.dataPayload { type := 0, flags := 8, rawStream := 1 } (bytes [10, 97])) matches .error _)
+  checkEq "frame longer than the limit"
+    (errorOf (Http2.framing.step (bytes [0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 1]))) none
+
+/-- XPC messages and values. -/
+def xpc : TestM Unit := do
+  let kv : Xpc.Message := { flags := 0x101, messageId := 1, body := some (.dict #[("k", .string "v")]) }
+  checkEq "XPC message bytes" ((kv.encode).toOption.map (·.data.toList)) (some [
+    0x92, 0x0b, 0xb0, 0x29, 0x01, 0x01, 0, 0, 0x24, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    0x42, 0x37, 0x13, 0x42, 5, 0, 0, 0,
+    0, 0xf0, 0, 0, 0x14, 0, 0, 0, 1, 0, 0, 0,
+    0x6b, 0, 0, 0, 0, 0x90, 0, 0, 2, 0, 0, 0, 0x76, 0, 0, 0])
+  let empty : Xpc.Message := { flags := 0x400001, messageId := 0, body := none }
+  checkEq "XPC message without a body" ((empty.encode).toOption.map (·.data.toList)) (some [
+    0x92, 0x0b, 0xb0, 0x29, 0x01, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  let rich : Xpc.Value := .dict #[
+    ("null", .null), ("t", .bool true), ("f", .bool false), ("neg", .int64 (-5)),
+    ("big", .uint64 0xffffffffffffffff), ("pi", .double 3.25), ("when", .date 1000),
+    ("d0", .data .empty), ("d3", .data (bytes [1, 2, 3])), ("d4", .data (bytes [1, 2, 3, 4])),
+    ("s", .string "héllo"), ("empty", .string ""), ("id", .uuid (bytes (List.range 16))),
+    ("list", .array #[.uint64 1, .string "two", .array #[]]), ("nested", .dict #[("x", .dict #[])]),
+    ("ft", .fileTransfer 7 (.dict #[("s", .uint64 3)]))]
+  let back := do
+    let bytes ← ({ flags := 0x10101, messageId := 9, body := some rich } : Xpc.Message).encode
+    let .ok (.frame h payload rest) := Xpc.framing.step bytes | throw "not one frame"
+    unless rest.isEmpty do throw "bytes after the frame"
+    Xpc.Message.decode h payload
+  checkEq "XPC values round-trip" (back.toOption.map fun m => (m.flags, m.messageId,
+    m.body.map (·.render))) (some ((0x10101 : UInt32), (9 : UInt64), some rich.render))
+  checkEq "XPC lookup" ((rich.get? "s").map (·.render)) (some "\"héllo\"")
+  let nulKey : Xpc.Message :=
+    { flags := 1, messageId := 0, body := some (.dict #[("a" ++ "\x00" ++ "b", .null)]) }
+  check "XPC key with a NUL" (nulKey.encode matches .error _)
+  checkEq "XPC bad magic" (errorOf (Xpc.framing.step (bytes (List.replicate 24 0)))) (some .badMagic)
+  let tooDeep := (List.range 70).foldl (fun v _ => Xpc.Value.array #[v]) .null
+  let deep : Xpc.Message := { flags := 1, messageId := 0, body := some tooDeep }
+  check "XPC nesting limit" (deep.encode matches .error _)
+
 /-- A random string mixing ASCII, XML metacharacters and non-ASCII characters. -/
 private def randomString : IO String := do
   let alphabet := "abcXYZ019 <>&'\"\t-_.:é漢😀".toList.toArray
@@ -332,5 +401,7 @@ def all : TestM Unit := do
   lockdown
   requestProperties
   cdTunnel
+  http2
+  xpc
 
 end LevitateTests.Wire
