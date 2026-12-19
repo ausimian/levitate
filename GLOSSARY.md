@@ -1,0 +1,76 @@
+# Leavitate
+
+Talking to iOS devices from a host computer through usbmuxd and lockdown:
+finding attached devices, authenticating with a pair record, and reading
+device properties.
+
+## Parties
+
+**Host**:
+The computer leavitate runs on, identified to a device by its Host ID.
+_Avoid_: client, computer, Mac
+
+**Device**:
+An iOS device, identified by its UDID.
+_Avoid_: phone, iPhone, target
+
+**UDID**:
+The stable, globally unique identifier of a device.
+_Avoid_: serial, device ID
+
+**Attachment ID**:
+The numeric handle usbmuxd assigns to a device while it is attached; it is
+not a device's identity and changes on every re-attach.
+_Avoid_: device ID, DeviceID, handle
+
+## Trust
+
+**Pair Record**:
+The credentials that establish trust between a host and a device: host and
+device certificates, host private key, Host ID and System BUID.
+_Avoid_: pairing record, pairing file, lockdown record
+
+**Host ID**:
+The identifier of a host within one pair record.
+_Avoid_: host UUID
+
+**System BUID**:
+The identifier of the host's usbmuxd installation, presented alongside the
+Host ID when starting a session.
+_Avoid_: BUID, system ID
+
+## Communication
+
+**usbmuxd**:
+The host daemon that multiplexes byte streams to attached devices and
+stores pair records.
+_Avoid_: muxer, mux
+
+**Connection**:
+A byte stream from the host to one port on a device, tunnelled through
+usbmuxd.
+_Avoid_: socket, channel, tunnel
+
+**Lockdown**:
+The device-side service on port 62078 that answers property queries,
+starts sessions and starts services.
+_Avoid_: lockdownd (except when naming the process)
+
+**Session**:
+The authenticated, encrypted state of a lockdown connection after a
+successful StartSession; it ends only when the connection closes.
+_Avoid_: TLS connection, secure channel
+
+**Property**:
+A value read from lockdown, addressed by an optional domain and an
+optional key.
+_Avoid_: value, attribute, info
+
+**Domain**:
+A named group of properties within lockdown, such as
+`com.apple.disk_usage`; the absence of a domain means the global domain.
+_Avoid_: namespace, category
+
+**Service**:
+A device-side endpoint started via lockdown and reached on its own port.
+_Avoid_: daemon, endpoint
