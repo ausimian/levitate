@@ -97,7 +97,17 @@ def all : TestM Unit := do
   check "binary reads a session-only property" (o.exitCode == 0 &&
     (o.stdout.splitOn "<integer>").length == 2) o.stderr
   let o ← LeavitateTests.Cli.runBinary ["info", "--udid", udid.value, "--key", "NoSuchKeyAtAll"]
-  checkEq "binary reports a missing key" (o.exitCode, o.stdout, o.stderr)
-    (1, "", "leavitate: lockdown: MissingValue\n")
+  checkEq "binary reports a missing key" (o.exitCode, o.stdout.isEmpty, o.stderr)
+    (1, true, "leavitate: lockdown: MissingValue\n")
+  -- Whole domains carry dates, data and nested values: the printed XML must read back.
+  let readsBack (o : IO.Process.Output) (key : String) : Bool :=
+    o.exitCode == 0 && o.stderr.isEmpty &&
+      (decode o.stdout.toUTF8).toOption.any fun p => (p.getAs? (α := Plist) key).toOption.isSome
+  let o ← LeavitateTests.Cli.runBinary ["info", "--udid", udid.value]
+  check "binary prints the global domain as a plist that reads back"
+    (readsBack o "ProductVersion") o.stderr
+  let o ← LeavitateTests.Cli.runBinary ["info", "--udid", udid.value, "--domain", "com.apple.disk_usage"]
+  check "binary prints a session-only domain as a plist that reads back"
+    (readsBack o "TotalDiskCapacity") o.stderr
 
 end LeavitateTests.Device

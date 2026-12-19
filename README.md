@@ -13,6 +13,29 @@ device properties.
 
 See [GLOSSARY.md](GLOSSARY.md) for the domain language and [docs/adr](docs/adr) for decisions.
 
+## Command-line tool
+
+```
+leavitate list [--socket PATH]
+leavitate info [--udid UDID] [--domain DOMAIN] [--key KEY] [--socket PATH]
+leavitate help
+```
+
+`list` prints the devices attached by USB. `info` starts a session with the device's pair record
+and prints a property: `KEY` in `DOMAIN`, all of `DOMAIN`, or the global domain when neither is
+given. Without `--udid`, the only device attached by USB is used. `--socket` names usbmuxd's
+socket, `/var/run/usbmuxd` by default.
+
+Results are XML plists on standard output, and errors go to standard error. The exit code is 0 on
+success, 1 when the command fails and 2 when the arguments are wrong.
+
+## Tests
+
+`lake test` runs the suite against fake servers. With a trusted device attached by USB,
+`LEAVITATE_DEVICE_UDID=auto lake test` also runs it against the device; set the variable to a UDID
+to choose one of several. The device tests check the shape of what they read and print none of
+it.
+
 ## Requirements
 
 - Lean `v4.37.1`.

@@ -48,7 +48,9 @@ def parsing : TestM Unit := do
   fails ["info", "--key"] "--key needs a value"
   fails ["info", "--key", "--domain", "D"] "--key needs a value"
   fails ["info", "--key", "A", "--key", "B"] "--key given more than once"
-  fails ["help", "list"] "unknown command help"
+  parses ["help", "list"] .help
+  parses ["list", "--help"] .help
+  parses ["info", "--key", "K", "-h"] .help
 
 /-- How the fake device's lockdown answers. -/
 abbrev LockdownResponder := Lockdown.Responder

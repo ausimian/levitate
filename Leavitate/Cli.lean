@@ -54,10 +54,16 @@ private def parseOptions (allowed : List String) : List String → Options → E
     else if (opts.lookup flag).isSome then .error s!"{flag} given more than once"
     else parseOptions allowed rest (opts ++ [(flag, value)])
 
-/-- Read the command line. -/
+/-- Read the command line. `help`, or `--help` or `-h` anywhere, asks for usage. -/
 def parse : List String → Except String Command
   | [] => .error "no command given"
-  | ["help"] | ["--help"] | ["-h"] => .ok .help
+  | "help" :: _ => .ok .help
+  | args@(_ :: _) =>
+    if args.contains "--help" || args.contains "-h" then .ok .help else parseCommand args
+where
+  /-- Read a command and its options. -/
+  parseCommand : List String → Except String Command
+  | [] => .error "no command given"
   | "list" :: args => do
     let opts ← parseOptions ["--socket"] args []
     return .list ((opts.lookup "--socket").map System.FilePath.mk)
