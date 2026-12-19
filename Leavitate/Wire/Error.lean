@@ -21,6 +21,8 @@ inductive UsbmuxResult where
   | badDevice
   /-- The device refused the connection to the requested port. -/
   | connectionRefused
+  /-- The device has no service on the requested port. -/
+  | noSuchService
   /-- usbmuxd does not support the requested protocol version. -/
   | badVersion
   /-- Any other code. -/
@@ -35,6 +37,7 @@ def ofCode? : Nat → Option UsbmuxResult
   | 1 => some .badCommand
   | 2 => some .badDevice
   | 3 => some .connectionRefused
+  | 4 => some .noSuchService
   | 6 => some .badVersion
   | n => some (.other n)
 

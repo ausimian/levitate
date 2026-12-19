@@ -12,7 +12,8 @@ stream until `step` succeeds.
 
 The theorems here are what the IO layers rely on:
 
-* `step_encode`: an encoded frame decodes to itself, whatever follows it.
+* `step_encode`: a frame `encode` produced decodes to itself, whatever follows it, and
+  `encode_eq_error`: `encode` refuses exactly the payloads `step` would reject.
 * `step_append_frame`, `step_append_error`: more bytes never change a decision `step` has made.
 * `step_needMore_size`: while `step` asks for more bytes, the buffer is smaller than a header
   plus the largest payload, so an oversized length is rejected from the header alone.
@@ -70,9 +71,10 @@ namespace Framing
 
 variable {Meta : Type} (F : Framing Meta)
 
-/-- The bytes of a frame carrying `payload`. -/
-def encode (m : Meta) (payload : ByteArray) : ByteArray :=
-  F.header m payload.size ++ payload
+/-- The bytes of a frame carrying `payload`, or an error if the payload is too long. -/
+def encode (m : Meta) (payload : ByteArray) : Except FrameError ByteArray :=
+  if payload.size ≤ F.maxPayload then .ok (F.header m payload.size ++ payload)
+  else .error (.tooLarge payload.size F.maxPayload)
 
 /-- Take one frame off the front of `buf`, if it holds a whole one. -/
 def step (buf : ByteArray) : Except FrameError (Step Meta) :=
@@ -173,26 +175,42 @@ theorem step_append_error {a b : ByteArray} {e : FrameError}
       split at h <;> cases h
 
 /-- An encoded frame decodes to itself, whatever bytes follow it. -/
-theorem step_encode {m : Meta} {payload : ByteArray} (rest : ByteArray)
-    (hp : payload.size ≤ F.maxPayload) :
-    F.step (F.encode m payload ++ rest) = .ok (.frame m payload rest) := by
-  have hframe : F.step (F.encode m payload) = .ok (.frame m payload .empty) := by
-    have hs := F.size_header m payload.size
-    unfold step encode
-    have h1 : ¬(F.header m payload.size ++ payload).size < F.headerSize := by
-      simp only [ByteArray.size_append]; omega
-    have hhd : (F.header m payload.size ++ payload).extract 0 F.headerSize =
-        F.header m payload.size :=
-      ByteArray.extract_append_eq_left hs.symm
-    simp only [h1, ↓reduceIte, hhd, F.parseHeader_header _ _ hp]
-    have h2 : ¬(F.header m payload.size ++ payload).size < F.headerSize + payload.size := by
-      simp only [ByteArray.size_append]; omega
-    simp only [h2, ↓reduceIte]
-    congr 2
-    · exact ByteArray.extract_append_eq_right hs.symm (by rw [hs])
-    · ext1
-      simp [hs]
-  simpa using F.step_append_frame (b := rest) hframe
+theorem step_encode {m : Meta} {payload bytes : ByteArray} (rest : ByteArray)
+    (h : F.encode m payload = .ok bytes) :
+    F.step (bytes ++ rest) = .ok (.frame m payload rest) := by
+  unfold encode at h
+  split at h
+  · rename_i hp
+    cases h
+    have hframe : F.step (F.header m payload.size ++ payload) = .ok (.frame m payload .empty) := by
+      have hs := F.size_header m payload.size
+      unfold step
+      have h1 : ¬(F.header m payload.size ++ payload).size < F.headerSize := by
+        simp only [ByteArray.size_append]; omega
+      have hhd : (F.header m payload.size ++ payload).extract 0 F.headerSize =
+          F.header m payload.size :=
+        ByteArray.extract_append_eq_left hs.symm
+      simp only [h1, ↓reduceIte, hhd, F.parseHeader_header _ _ hp]
+      have h2 : ¬(F.header m payload.size ++ payload).size < F.headerSize + payload.size := by
+        simp only [ByteArray.size_append]; omega
+      simp only [h2, ↓reduceIte]
+      congr 2
+      · exact ByteArray.extract_append_eq_right hs.symm (by rw [hs])
+      · ext1
+        simp [hs]
+    simpa using F.step_append_frame (b := rest) hframe
+  · cases h
+
+/-- `encode` rejects exactly the payloads longer than the framing allows. -/
+theorem encode_eq_error {m : Meta} {payload : ByteArray} {e : FrameError} :
+    F.encode m payload = .error e ↔ F.maxPayload < payload.size ∧
+      e = .tooLarge payload.size F.maxPayload := by
+  unfold encode
+  split
+  · simp only [reduceCtorEq, false_iff, not_and]; omega
+  · simp only [Except.error.injEq]; constructor
+    · intro h; exact ⟨by omega, h.symm⟩
+    · intro ⟨_, h⟩; exact h.symm
 
 /-- Read one frame: take it from `buf` if `buf` holds one, otherwise receive more bytes with
 `recv` and try again. `recv` returns `none` at the end of the stream; an empty chunk is treated

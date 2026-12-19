@@ -53,7 +53,7 @@ where
 
 /-- The bytes of a request frame. -/
 def Request.encode (label : String) (r : Request) : Except Error ByteArray := do
-  return framing.encode () (← toXml (r.toPlist label))
+  (framing.encode () (← toXml (r.toPlist label))).mapError (.protocol ∘ .frame)
 
 /-- Read a reply to `r`: fail with its `Error` if it has one, or if it answers another
 request. -/

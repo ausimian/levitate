@@ -54,7 +54,8 @@ where
 /-- The bytes of a request frame. -/
 def Request.encode (client : ClientInfo) (tag : UInt32) (r : Request) : Except Error ByteArray := do
   let body ← toXml (r.toPlist client)
-  return framing.encode { version := protocolVersion, messageType := plistMessage, tag } body
+  (framing.encode { version := protocolVersion, messageType := plistMessage, tag } body).mapError
+    (.protocol ∘ .frame)
 
 /-- Read a reply frame's plist, checking its header. -/
 def decodeReply (h : Header) (payload : ByteArray) : Except Error Plist := do
