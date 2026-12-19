@@ -1,4 +1,4 @@
-# Leavitate
+# Levitate
 
 Talking to iOS devices from a host computer through usbmuxd and lockdown:
 finding attached devices, authenticating with a pair record, and reading
@@ -7,7 +7,7 @@ device properties.
 ## Parties
 
 **Host**:
-The computer leavitate runs on, identified to a device by its Host ID.
+The computer levitate runs on, identified to a device by its Host ID.
 _Avoid_: client, computer, Mac
 
 **Device**:

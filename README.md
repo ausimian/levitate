@@ -1,4 +1,4 @@
-# leavitate
+# levitate
 
 A Lean 4 library and command-line tool for talking to iOS devices over usbmuxd and lockdown:
 listing attached devices, starting an authenticated session with a pair record, and reading
@@ -6,21 +6,21 @@ device properties.
 
 ## Layout
 
-- `Leavitate.Wire`: pure usbmux and lockdown codecs, with proofs about framing.
-- `Leavitate.Usbmux`: the usbmuxd client, connections tunnelled through it, and listeners for
+- `Levitate.Wire`: pure usbmux and lockdown codecs, with proofs about framing.
+- `Levitate.Usbmux`: the usbmuxd client, connections tunnelled through it, and listeners for
   devices being attached and detached.
-- `Leavitate.Lockdown`: the lockdown client.
-- `leavitate`: the command-line tool.
+- `Levitate.Lockdown`: the lockdown client.
+- `levitate`: the command-line tool.
 
 See [GLOSSARY.md](GLOSSARY.md) for the domain language and [docs/adr](docs/adr) for decisions.
 
 ## Command-line tool
 
 ```
-leavitate list [--socket PATH]
-leavitate info [--udid UDID] [--domain DOMAIN] [--key KEY] [--socket PATH]
-leavitate listen [--udid UDID] [--socket PATH]
-leavitate help
+levitate list [--socket PATH]
+levitate info [--udid UDID] [--domain DOMAIN] [--key KEY] [--socket PATH]
+levitate listen [--udid UDID] [--socket PATH]
+levitate help
 ```
 
 `list` prints the devices attached by USB. `info` starts a session with the device's pair record
@@ -63,7 +63,7 @@ callbacks, so nothing can form a reference cycle with the listener: see
 ## Tests
 
 `lake test` runs the suite against fake servers. With a trusted device attached by USB,
-`LEAVITATE_DEVICE_UDID=auto lake test` also runs it against the device; set the variable to a UDID
+`LEVITATE_DEVICE_UDID=auto lake test` also runs it against the device; set the variable to a UDID
 to choose one of several. The device tests check the shape of what they read and print none of
 it.
 

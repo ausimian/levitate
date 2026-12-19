@@ -25,6 +25,6 @@
    "dir": "../plister",
    "copy": false,
    "configFile": "lakefile.toml"}],
- "name": "leavitate",
+ "name": "levitate",
  "lakeDir": ".lake",
  "fixedToolchain": false}

@@ -1,0 +1,250 @@
+module
+
+public import Levitate.Wire
+public import LevitateTests.Harness
+
+/-!
+# Wire tests
+
+Framing on concrete bytes, and message codecs on hand-written replies. Identifiers in the
+fixtures are made up.
+-/
+
+public section
+
+namespace LevitateTests.Wire
+
+open Levitate Levitate.Wire Plister
+
+private def bytes (xs : List Nat) : ByteArray := ⟨xs.toArray.map (·.toUInt8)⟩
+
+private def frameOf {Meta : Type} : Except FrameError (Step Meta) → Option (Meta × ByteArray × ByteArray)
+  | .ok (.frame m p r) => some (m, p, r)
+  | _ => none
+
+private def isNeedMore {Meta : Type} : Except FrameError (Step Meta) → Bool
+  | .ok .needMore => true
+  | _ => false
+
+private def errorOf {Meta : Type} : Except FrameError (Step Meta) → Option FrameError
+  | .error e => some e
+  | _ => none
+
+private def errOf : Except Error α → Option String
+  | .error e => some (toString e)
+  | .ok _ => none
+
+private def xml (s : String) : Plist :=
+  match decode s.toUTF8 with
+  | .ok p => p
+  | .error e => panic! s!"bad fixture: {e}"
+
+private def enc {Meta : Type} (F : Framing Meta) (m : Meta) (payload : ByteArray) : ByteArray :=
+  match F.encode m payload with
+  | .ok b => b
+  | .error e => panic! s!"cannot encode test frame: {repr e}"
+
+private def plistDoc (body : String) : String :=
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">" ++ body ++ "</plist>"
+
+/-- Framing on concrete bytes. -/
+def framing : TestM Unit := do
+  let h : Usbmux.Header := { version := 1, messageType := 8, tag := 7 }
+  checkEq "usbmux header bytes" (Usbmux.header h 10).data.toList
+    ((bytes [26, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 0]).data.toList)
+  checkEq "lockdown header bytes" (Lockdown.header () 300).data.toList
+    ((bytes [0, 0, 1, 44]).data.toList)
+  let payload := "hello".toUTF8
+  let frame := enc Usbmux.framing h payload
+  checkEq "usbmux round trip" ((frameOf (Usbmux.framing.step (frame ++ bytes [9]))).map
+      fun (m, p, r) => (m, p.data.toList, r.data.toList))
+    (some (h, payload.data.toList, [9]))
+  check "usbmux partial header needs more" (isNeedMore (Usbmux.framing.step (frame.extract 0 15)))
+  check "usbmux partial payload needs more" (isNeedMore (Usbmux.framing.step (frame.extract 0 20)))
+  checkEq "usbmux length below header"
+    (errorOf (Usbmux.framing.step (bytes [15, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0])))
+    (some (.lengthTooSmall 15))
+  -- 2 MiB + 16 declared, rejected from the header alone.
+  checkEq "usbmux oversize"
+    (errorOf (Usbmux.framing.step (bytes [16, 0, 32, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0])))
+    (some (.tooLarge (2 * 1024 * 1024) Usbmux.maxPayload))
+  checkEq "encode refuses oversize payload"
+    (match Usbmux.framing.encode h (ByteArray.mk (Array.replicate (Usbmux.maxPayload + 1) 0)) with
+     | .error e => some e | .ok _ => none)
+    (some (.tooLarge (Usbmux.maxPayload + 1) Usbmux.maxPayload))
+  checkEq "lockdown oversize from four bytes"
+    (errorOf (Lockdown.framing.step (bytes [0, 0x90, 0, 0])))
+    (some (.tooLarge 0x900000 Lockdown.maxPayload))
+  -- Two frames split one byte at a time: the first comes back, and nothing after it is lost.
+  let second := enc Lockdown.framing () "second".toUTF8
+  let stream := enc Lockdown.framing () "first".toUTF8 ++ second
+  let chunks := stream.data.toList.map fun b => ByteArray.mk #[b]
+  let (res, left) := Id.run ((Lockdown.framing.readFrame Framing.recvList .empty).run chunks)
+  match res with
+  | .ok (.frame _ p r) =>
+    checkEq "readFrame payload" p.data.toList "first".toUTF8.data.toList
+    checkEq "readFrame loses nothing" (r ++ Framing.concat left).data.toList second.data.toList
+  | _ => check "readFrame returns a frame" false
+  let (eof, _) := Id.run ((Lockdown.framing.readFrame Framing.recvList .empty).run
+    [stream.extract 0 6])
+  check "readFrame eof mid-frame" (match eof with | .ok (.eof b) => b.size == 6 | _ => false)
+
+/-- usbmuxd requests and replies. -/
+def usbmux : TestM Unit := do
+  let connect := Usbmux.Request.toPlist {} (.connect ⟨5⟩ Port.lockdown)
+  checkEq "connect port byte-swapped" (connect.getAs? (α := Nat) "PortNumber").toOption (some 0x7EF2)
+  checkEq "connect message type" (connect.getAs? (α := String) "MessageType").toOption (some "Connect")
+  match Usbmux.Request.encode {} 3 .listDevices with
+  | .error e => check "encode ListDevices" false (toString e)
+  | .ok frame =>
+    match Usbmux.framing.step frame with
+    | .ok (.frame h p _) =>
+      checkEq "request header" h { version := 1, messageType := 8, tag := 3 }
+      checkEq "request plist" ((Usbmux.decodeReply h p).toOption.bind
+        fun q => (q.getAs? (α := String) "MessageType").toOption) (some "ListDevices")
+    | _ => check "request frame" false
+  let list := xml (plistDoc "<dict><key>DeviceList</key><array>
+    <dict><key>DeviceID</key><integer>26</integer><key>MessageType</key><string>Attached</string>
+      <key>Properties</key><dict><key>ConnectionType</key><string>USB</string>
+      <key>DeviceID</key><integer>26</integer>
+      <key>SerialNumber</key><string>00000000-0000000000000001</string></dict></dict>
+    <dict><key>DeviceID</key><integer>27</integer><key>MessageType</key><string>Attached</string>
+      <key>Properties</key><dict><key>ConnectionType</key><string>Network</string>
+      <key>SerialNumber</key><string>00000000-0000000000000002</string></dict></dict>
+    <dict><key>DeviceID</key><integer>28</integer>
+      <key>Properties</key><dict><key>ConnectionType</key><string>Carrier Pigeon</string>
+      <key>SerialNumber</key><string>00000000-0000000000000003</string></dict></dict>
+    </array></dict>")
+  checkEq "device list" (Usbmux.decodeDeviceList list).toOption (some #[
+    { attachmentId := ⟨26⟩, udid := ⟨"00000000-0000000000000001"⟩, connectionType := .usb },
+    { attachmentId := ⟨27⟩, udid := ⟨"00000000-0000000000000002"⟩, connectionType := .network },
+    { attachmentId := ⟨28⟩, udid := ⟨"00000000-0000000000000003"⟩,
+      connectionType := .other "Carrier Pigeon" }])
+  let result (n : Nat) := xml (plistDoc s!"<dict><key>MessageType</key><string>Result</string>
+    <key>Number</key><integer>{n}</integer></dict>")
+  checkEq "connect ok" (Usbmux.decodeConnect (result 0)).toOption (some ())
+  checkEq "connect refused" (errOf (Usbmux.decodeConnect (result 3))) (some "usbmuxd: Levitate.UsbmuxResult.connectionRefused")
+  checkEq "pair record for unknown device" (errOf (Usbmux.decodePairRecordData (result 2)))
+    (some "usbmuxd: Levitate.UsbmuxResult.badDevice")
+  checkEq "buid" (Usbmux.decodeBUID (xml (plistDoc
+    "<dict><key>BUID</key><string>00000000-0000-0000-0000-000000000000</string></dict>"))).toOption
+    (some "00000000-0000-0000-0000-000000000000")
+  checkEq "pair record data" ((Usbmux.decodePairRecordData (xml (plistDoc
+    "<dict><key>PairRecordData</key><data>AAEC</data></dict>"))).toOption.map (·.data.toList))
+    (some [0, 1, 2])
+  checkEq "listen ok" (Usbmux.decodeListen (result 0)).toOption (some ())
+  checkEq "listen refused" (errOf (Usbmux.decodeListen (result 1)))
+    (some "usbmuxd: Levitate.UsbmuxResult.badCommand")
+  let event (body : String) := Usbmux.decodeEvent (xml (plistDoc s!"<dict>{body}</dict>"))
+  let attached := event "<key>MessageType</key><string>Attached</string>
+    <key>DeviceID</key><integer>26</integer><key>Properties</key><dict>
+    <key>ConnectionType</key><string>USB</string>
+    <key>SerialNumber</key><string>00000000-0000000000000001</string></dict>"
+  let e26 : Usbmux.DeviceEntry :=
+    { attachmentId := ⟨26⟩, udid := ⟨"00000000-0000000000000001"⟩, connectionType := .usb }
+  checkEq "attached event" attached.toOption (some (some (.attached e26)))
+  checkEq "detached event" (event "<key>MessageType</key><string>Detached</string>
+    <key>DeviceID</key><integer>26</integer>").toOption (some (some (.detached ⟨26⟩)))
+  checkEq "paired event is ignored" (event "<key>MessageType</key><string>Paired</string>
+    <key>DeviceID</key><integer>26</integer>").toOption (some none)
+  check "attached event without properties" ((errOf (event
+    "<key>MessageType</key><string>Attached</string><key>DeviceID</key><integer>26</integer>")).any
+    (·.startsWith "protocol: unexpected reply: Properties"))
+  check "event without a message type"
+    ((errOf (event "<key>DeviceID</key><integer>26</integer>")).isSome)
+
+/-- Tracking attached devices. -/
+def tracker : TestM Unit := do
+  let e (id : Nat) (u : String) : Usbmux.DeviceEntry :=
+    { attachmentId := ⟨id⟩, udid := ⟨u⟩, connectionType := .usb }
+  let run (raws : List Usbmux.RawEvent) : Usbmux.Tracker × Array Usbmux.DeviceEvent :=
+    raws.foldl (init := ({}, #[])) fun (t, out) raw =>
+      let (t', ev) := t.apply raw
+      (t', match ev with | some ev => out.push ev | none => out)
+  let (t, out) := run [.attached (e 1 "a"), .attached (e 2 "b"), .detached ⟨1⟩, .detached ⟨9⟩]
+  checkEq "detach filled in, unknown detach dropped" out
+    #[.attached (e 1 "a"), .attached (e 2 "b"), .detached (e 1 "a")]
+  checkEq "snapshot after detach" t.snapshot #[.attached (e 2 "b")]
+  let (t, out) := run [.attached (e 1 "a"), .attached (e 2 "b"), .attached (e 1 "c")]
+  checkEq "repeated attach is passed on" out.size 3
+  checkEq "repeated attach replaces the entry" t.snapshot #[.attached (e 2 "b"), .attached (e 1 "c")]
+
+/-- Lockdown requests and replies. -/
+def lockdown : TestM Unit := do
+  let req := Lockdown.Request.getValue (some "com.apple.disk_usage") none
+  let p := req.toPlist "test"
+  checkEq "getValue fields" ((p.getAs? (α := String) "Domain").toOption,
+      (p.getAsOpt? (α := String) "Key").toOption, (p.getAs? (α := String) "Label").toOption)
+    (some "com.apple.disk_usage", some none, some "test")
+  let reply (body : String) : ByteArray := (plistDoc s!"<dict>{body}</dict>").toUTF8
+  checkEq "lockdown error" (errOf (Lockdown.decodeReply req (reply
+    "<key>Request</key><string>GetValue</string><key>Error</key><string>GetProhibited</string>")))
+    (some "lockdown: GetProhibited")
+  check "reply to another request"
+    ((errOf (Lockdown.decodeReply req (reply "<key>Request</key><string>QueryType</string>"))).isSome)
+  let ss := Lockdown.decodeReply (.startSession "h" "b") (reply
+    "<key>Request</key><string>StartSession</string><key>SessionID</key><string>S</string>
+     <key>EnableSessionSSL</key><true/>")
+  checkEq "start session" (ss.bind Lockdown.decodeStartSession).toOption
+    (some { sessionId := "S", enableSSL := true })
+  let gv := Lockdown.decodeReply (.getValue none none) (reply
+    "<key>Request</key><string>GetValue</string><key>Value</key><dict>
+     <key>DeviceName</key><string>Test Phone</string><key>ProductVersion</key><string>18.2</string>
+     <key>ProductType</key><integer>3</integer></dict>")
+  checkEq "device summary"
+    ((gv.bind Lockdown.decodeGetValue).toOption.join.map Lockdown.DeviceSummary.ofPlist)
+    (some { deviceName := some "Test Phone", productType := none, productVersion := some "18.2",
+            buildVersion := none, uniqueDeviceId := none })
+  checkEq "unknown lockdown error" (LockdownError.ofString "NewInIOS99") (.other "NewInIOS99")
+
+/-- A random string mixing ASCII, XML metacharacters and non-ASCII characters. -/
+private def randomString : IO String := do
+  let alphabet := "abcXYZ019 <>&'\"\t-_.:é漢😀".toList.toArray
+  let n ← IO.rand 0 24
+  let mut s := ""
+  for _ in [0:n] do
+    s := s.push alphabet[← IO.rand 0 (alphabet.size - 1)]!
+  return s
+
+/-- Lockdown requests with random labels, domains and keys survive framing and XML: the frame
+decodes, and the plist carries the same fields. -/
+def requestProperties : TestM Unit := do
+  let mut ok := true
+  for _ in [0:200] do
+    let label ← randomString
+    let domain ← (do if (← IO.rand 0 1) == 0 then pure none else some <$> randomString)
+    let key ← (do if (← IO.rand 0 1) == 0 then pure none else some <$> randomString)
+    let req := Lockdown.Request.getValue domain key
+    let back : Option Plist := do
+      let bytes ← (req.encode label).toOption
+      let .ok (.frame () payload rest) := Lockdown.framing.step bytes | none
+      guard rest.isEmpty
+      (decode payload).toOption
+    if back != some (req.toPlist label) then
+      ok := false
+      IO.eprintln s!"request did not round-trip: {repr req} with label {repr label}"
+  check "random lockdown requests round-trip" ok
+  let mut ok2 := true
+  for _ in [0:200] do
+    let udid ← randomString
+    let tag ← IO.rand 0 1000
+    let req := Usbmux.Request.readPairRecord ⟨udid⟩
+    let back : Option (Usbmux.Header × Plist) := do
+      let bytes ← (req.encode {} tag.toUInt32).toOption
+      let .ok (.frame h payload _) := Usbmux.framing.step bytes | none
+      let p ← (Usbmux.decodeReply h payload).toOption
+      pure (h, p)
+    if back.map (·.1.tag) != some tag.toUInt32 ||
+        (back.bind fun (_, p) => (p.getAs? (α := String) "PairRecordID").toOption) != some udid then
+      ok2 := false
+  check "random usbmux requests round-trip" ok2
+
+/-- All wire tests. -/
+def all : TestM Unit := do
+  framing
+  usbmux
+  tracker
+  lockdown
+  requestProperties
+
+end LevitateTests.Wire

@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-package leavitate where
+package levitate where
   version := v!"0.1.0"
   leanOptions := #[⟨`linter.missingDocs, true⟩]
 
@@ -13,46 +13,46 @@ require culvert from "../culvert/main"
 
 /-- Pure protocol codecs: usbmux and lockdown framing and messages. No IO; home of the proofs. -/
 @[default_target]
-lean_lib LeavitateWire where
-  roots := #[`Leavitate.Wire]
-  globs := #[.andSubmodules `Leavitate.Wire]
+lean_lib LevitateWire where
+  roots := #[`Levitate.Wire]
+  globs := #[.andSubmodules `Levitate.Wire]
   -- Under the module system, the interpreter runs imported definitions only as native code.
   precompileModules := true
 
 /-- The usbmuxd client, and connections to device ports tunnelled through it. -/
 @[default_target]
-lean_lib LeavitateUsbmux where
-  roots := #[`Leavitate.Usbmux]
-  globs := #[.andSubmodules `Leavitate.Usbmux]
-  -- Not precompiled: with it, elaborating `Leavitate.Lockdown` failed to load this library
+lean_lib LevitateUsbmux where
+  roots := #[`Levitate.Usbmux]
+  globs := #[.andSubmodules `Levitate.Usbmux]
+  -- Not precompiled: with it, elaborating `Levitate.Lockdown` failed to load this library
   -- (`symbol not found` for a culvert function). The suspected cause is that Lake loads this
   -- package's precompiled libraries before its dependencies'. Executables link everything
   -- statically regardless; only `#eval` of this library from another module is affected.
 
 /-- The lockdown client: properties and sessions over a connection. -/
 @[default_target]
-lean_lib LeavitateLockdown where
-  roots := #[`Leavitate.Lockdown]
-  globs := #[.andSubmodules `Leavitate.Lockdown]
-  -- Not precompiled, for the reason given for `LeavitateUsbmux`.
+lean_lib LevitateLockdown where
+  roots := #[`Levitate.Lockdown]
+  globs := #[.andSubmodules `Levitate.Lockdown]
+  -- Not precompiled, for the reason given for `LevitateUsbmux`.
 
 /-- The command-line tool's parsing and commands, kept apart from `Main` to be tested. -/
 @[default_target]
-lean_lib LeavitateCli where
-  roots := #[`Leavitate.Cli]
-  -- Not precompiled, for the reason given for `LeavitateUsbmux`.
+lean_lib LevitateCli where
+  roots := #[`Levitate.Cli]
+  -- Not precompiled, for the reason given for `LevitateUsbmux`.
 
-/-- The `leavitate` command-line tool. -/
+/-- The `levitate` command-line tool. -/
 @[default_target]
-lean_exe leavitate where
+lean_exe levitate where
   root := `Main
 
-lean_lib LeavitateTests where
-  globs := #[.submodules `LeavitateTests]
+lean_lib LevitateTests where
+  globs := #[.submodules `LevitateTests]
 
 /-- The test suite, run by `lake test`. -/
 @[test_driver]
-lean_exe «leavitate-tests» where
-  root := `LeavitateTests.Main
-  -- The CLI tests run the built `leavitate` binary.
-  needs := #[leavitate]
+lean_exe «levitate-tests» where
+  root := `LevitateTests.Main
+  -- The CLI tests run the built `levitate` binary.
+  needs := #[levitate]
