@@ -5,11 +5,9 @@ package levitate where
   version := v!"0.1.0"
   leanOptions := #[⟨`linter.missingDocs, true⟩]
 
--- Path dependencies while all four projects are changing together; pinned git dependencies on
--- github.com/ausimian before publishing.
-require plister from "../plister"
-require domino from "../domino/main"
-require culvert from "../culvert/main"
+require plister from git "https://github.com/ausimian/plister.git" @ "3275a3ec10ac1d2e9e97f1355c9f9cbc7651a827"
+require domino from git "https://github.com/ausimian/domino.git" @ "cb228a4c0e562a6891db3491434bf3041a62bcff"
+require culvert from git "https://github.com/ausimian/culvert.git" @ "83a7873f7a4d4707c6bd79b78e4eaeb936e5ec33"
 
 /-- Pure protocol codecs: usbmux and lockdown framing and messages. No IO; home of the proofs. -/
 @[default_target]
