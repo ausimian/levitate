@@ -15,6 +15,7 @@ require culvert from "../culvert/main"
 @[default_target]
 lean_lib LeavitateWire where
   roots := #[`Leavitate.Wire]
+  globs := #[.andSubmodules `Leavitate.Wire]
   -- Under the module system, the interpreter runs imported definitions only as native code.
   precompileModules := true
 
@@ -35,10 +36,10 @@ lean_lib LeavitateLockdown where
 lean_exe leavitate where
   root := `Main
 
-lean_lib Tests where
-  roots := #[`Tests.Main]
+lean_lib LeavitateTests where
+  globs := #[.submodules `LeavitateTests]
 
 /-- The test suite, run by `lake test`. -/
 @[test_driver]
 lean_exe «leavitate-tests» where
-  root := `Tests.Main
+  root := `LeavitateTests.Main
