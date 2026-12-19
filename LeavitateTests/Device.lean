@@ -1,6 +1,6 @@
 module
 
-public import Leavitate.Usbmux
+public import Leavitate.Lockdown
 public import LeavitateTests.Harness
 public import LeavitateTests.Usbmux
 
@@ -46,6 +46,20 @@ def all : TestM Unit := do
       liftExcept (Lockdown.decodeQueryType (← liftExcept (Lockdown.decodeReply .queryType payload)))
     finally conn.close
   checkEq "lockdown answers QueryType through usbmuxd" r.toOption (some "com.apple.mobile.lockdown")
+  let r ← runM do
+    let c ← Lockdown.Client.connect (some udid)
+    try
+      tryCatch (do discard (c.getValue (some "com.apple.disk_usage") (some "TotalDiskCapacity")); pure none)
+        (fun e => pure (some (toString e)))
+    finally c.close
+  checkEq "disk usage needs a session" r.toOption (some (some "lockdown: GetProhibited"))
+  let r ← runM (Lockdown.withSession (udid := some udid) fun s => do
+    let summary ← s.summary
+    let capacity ← s.getValue (some "com.apple.disk_usage") (some "TotalDiskCapacity")
+    return (summary.productVersion.isSome, summary.uniqueDeviceId == some udid.value,
+      capacity.any fun | .int n => n > 0 | _ => false))
+  checkEq "TLS session reads protected values" r.toOption (some (true, true, true))
+  if r.toOption.isNone then IO.eprintln s!"   {errOf r}"
   let r ← runM (Usbmux.connect (some udid) ⟨1⟩)
   checkEq "closed port is refused" (errOf r) (some "usbmuxd: Leavitate.UsbmuxResult.connectionRefused")
 
