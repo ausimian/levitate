@@ -211,6 +211,77 @@ def lockdown : TestM Unit := do
             buildVersion := none, uniqueDeviceId := none })
   checkEq "unknown lockdown error" (LockdownError.ofString "NewInIOS99") (.other "NewInIOS99")
 
+/-- An IPv6 packet with a payload of `n` bytes, each `fill`; the header is zero but for the
+version and the payload length. -/
+private def ipv6Packet (n : Nat) (fill : UInt8 := 0xab) : ByteArray :=
+  bytes ([0x60, 0, 0, 0, n / 256, n % 256] ++ List.replicate 34 0) ++
+    ⟨(List.replicate n fill).toArray⟩
+
+/-- CDTunnel framing, handshake and packet splitting. -/
+def cdTunnel : TestM Unit := do
+  let req := (CDTunnel.encodeRequest 4096).toOption.getD .empty
+  checkEq "CDTunnel request header" (req.extract 0 10).data.toList
+    ("CDTunnel".toUTF8.data.toList ++ [0, (req.size - 10).toUInt8])
+  checkEq "CDTunnel request JSON" (String.fromUTF8? (req.extract 10 req.size))
+    (some "{\"mtu\":4096,\"type\":\"clientHandshakeRequest\"}")
+  checkEq "CDTunnel bad magic" (errorOf (CDTunnel.framing.step ("CDTunnex".toUTF8 ++ bytes [0, 0])))
+    (some .badMagic)
+  check "CDTunnel partial header" (isNeedMore (CDTunnel.framing.step "CDTun".toUTF8))
+  let reply (json : String) (mtu : Nat := 4096) := CDTunnel.decodeResponse json.toUTF8 mtu
+  let good := "{\"clientParameters\":{\"address\":\"fd00:1::2\",\"mtu\":16000,
+    \"netmask\":\"ffff:ffff:ffff:ffff::\"},\"serverAddress\":\"fd00:1::1\",
+    \"type\":\"serverHandshakeResponse\",\"serverRSDPort\":58783}"
+  checkEq "CDTunnel reply" ((reply good).toOption.map fun p => toString (repr p))
+    (some "{ clientAddress := fd00:1::2/64, mtu := 4096, serverAddress := fd00:1::1, rsdPort := 58783 }")
+  checkEq "CDTunnel reply MTU below the request" ((reply good 65535).toOption.map (·.mtu)) (some 16000)
+  check "CDTunnel reply with an MTU below IPv6's minimum"
+    ((errOf (reply (good.replace "16000" "1279"))).isSome)
+  check "CDTunnel request for an MTU below IPv6's minimum" ((errOf (reply good 1279)).isSome)
+  checkEq "CDTunnel MTU at IPv6's minimum" ((reply good 1280).toOption.map (·.mtu)) (some 1280)
+  check "CDTunnel reply of another type"
+    ((errOf (reply (good.replace "serverHandshakeResponse" "other"))).isSome)
+  check "CDTunnel reply with a gap in the netmask"
+    ((errOf (reply (good.replace "ffff:ffff:ffff:ffff::" "ffff::ffff"))).isSome)
+  check "CDTunnel reply with a bad address"
+    ((errOf (reply (good.replace "fd00:1::2" "nope"))).isSome)
+  check "CDTunnel reply that is not JSON" ((errOf (reply "{")).isSome)
+  checkEq "prefix of a full mask" (CDTunnel.prefixLength? (.ofParts 0xffff 0xffff 0xffff 0xffff
+    0xffff 0xffff 0xffff 0xffff)) (some 128)
+  checkEq "prefix of an empty mask" (CDTunnel.prefixLength? (.ofParts 0 0 0 0 0 0 0 0)) (some 0)
+  checkEq "prefix ending mid-segment" (CDTunnel.prefixLength? (.ofParts 0xffff 0xfe00 0 0 0 0 0 0))
+    (some 23)
+  let lists (r : Except String (Array ByteArray × ByteArray)) :=
+    r.toOption.map fun ((ps : Array ByteArray), (rest : ByteArray)) =>
+      (ps.map (fun (p : ByteArray) => p.data.toList), rest.data.toList)
+  let a := ipv6Packet 20
+  let b := ipv6Packet 0
+  let c := ipv6Packet 300 0xcd
+  let stream := a ++ b ++ c
+  checkEq "split whole packets" (lists (CDTunnel.splitPackets stream 4096))
+    (lists (.ok (#[a, b, c], .empty)))
+  checkEq "split keeps a packet still arriving"
+    (lists (CDTunnel.splitPackets (stream.extract 0 (stream.size - 1)) 4096))
+    (lists (.ok (#[a, b], c.extract 0 (c.size - 1))))
+  checkEq "split keeps a partial header" (lists (CDTunnel.splitPackets (a ++ bytes [0x60, 0]) 4096))
+    (lists (.ok (#[a], bytes [0x60, 0])))
+  check "split rejects IPv4" ((CDTunnel.splitPackets (bytes (0x45 :: List.replicate 39 0)) 4096) matches .error _)
+  check "split rejects an oversized packet" ((CDTunnel.splitPackets c 100) matches .error _)
+  -- However the stream is cut into chunks, the same packets come out in order.
+  let mut ok := true
+  for _ in [0:100] do
+    let mut buf := ByteArray.empty
+    let mut out := #[]
+    let mut pos := 0
+    while pos < stream.size do
+      let n ← IO.rand 1 64
+      buf := buf ++ stream.extract pos (pos + n)
+      pos := pos + n
+      match CDTunnel.splitPackets buf 4096 with
+      | .ok (ps, rest) => out := out ++ ps; buf := rest
+      | .error _ => ok := false
+    ok := ok && out.map (·.data) == #[a.data, b.data, c.data] && buf.isEmpty
+  check "split is independent of chunking" ok
+
 /-- A random string mixing ASCII, XML metacharacters and non-ASCII characters. -/
 private def randomString : IO String := do
   let alphabet := "abcXYZ019 <>&'\"\t-_.:é漢😀".toList.toArray
@@ -260,5 +331,6 @@ def all : TestM Unit := do
   tracker
   lockdown
   requestProperties
+  cdTunnel
 
 end LevitateTests.Wire

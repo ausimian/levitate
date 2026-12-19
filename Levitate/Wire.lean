@@ -11,11 +11,12 @@ public import Levitate.Wire.Usbmux.Message
 public import Levitate.Wire.Usbmux.Tracker
 public import Levitate.Wire.Lockdown.Framing
 public import Levitate.Wire.Lockdown.Message
+public import Levitate.Wire.CDTunnel
 
 /-!
 # Levitate.Wire
 
-Pure codecs for the usbmux and lockdown protocols: frame encoding and decoding, and the typed
+Pure codecs for the usbmux, lockdown and CDTunnel protocols: frame encoding and decoding, and the typed
 requests and responses carried in those frames. Nothing here performs IO, so this is where the
 proofs about framing live.
 -/

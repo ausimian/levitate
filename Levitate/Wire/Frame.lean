@@ -31,6 +31,8 @@ inductive FrameError where
   | lengthTooSmall (declared : Nat)
   /-- The header declared a payload longer than the framing allows. -/
   | tooLarge (declared max : Nat)
+  /-- The header does not start with the format's magic bytes. -/
+  | badMagic
   deriving DecidableEq, Repr, Inhabited
 
 /-- A length-prefixed frame format, with the laws its header encoding obeys. `Meta` is whatever
