@@ -70,7 +70,7 @@ partial def serveStream (stream : Stream) (respond : Responder) : LevitateM Unit
   loop
 
 private def serve (client : Domino.Socket.Client) (respond : Responder) : Async Unit := do
-  discard (serveStream (← Stream.ofSocket client) respond).run
+  discard (serveStream (← Stream.ofSocket (Socket.of client)) respond).run
 
 /-- Run `f` with a client connected to a fake lockdown that answers with `respond`. -/
 def withFake (respond : Responder) (f : Client .plain → LevitateM α) : IO (Except Error α) := do
@@ -83,8 +83,8 @@ def withFake (respond : Responder) (f : Client .plain → LevitateM α) : IO (Ex
       let socket ← Domino.Socket.Client.mk
       let (_, peer) ← transport (Async.concurrently (socket.connect path) server.accept)
       transport (background (t := AsyncTask) (serve peer respond))
-      let conn : Usbmux.Connection := { socket, stream := ← Stream.ofSocket socket }
-      f (← Client.ofConnection { timeoutMs := 300, allowPlaintextSession := true } ⟨"fake"⟩ conn)
+      let stream ← Stream.ofSocket (Socket.of socket)
+      f (← Client.ofStream { timeoutMs := 300, allowPlaintextSession := true } ⟨"fake"⟩ stream)
   finally
     server.close
 

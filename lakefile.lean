@@ -17,11 +17,11 @@ lean_lib LevitateWire where
   -- Under the module system, the interpreter runs imported definitions only as native code.
   precompileModules := true
 
-/-- The usbmuxd client, and connections to device ports tunnelled through it. -/
+/-- Sockets, the usbmuxd client, and connections to device ports tunnelled through it. -/
 @[default_target]
 lean_lib LevitateUsbmux where
-  roots := #[`Levitate.Usbmux]
-  globs := #[.andSubmodules `Levitate.Usbmux]
+  roots := #[`Levitate.Socket, `Levitate.Usbmux]
+  globs := #[.one `Levitate.Socket, .andSubmodules `Levitate.Usbmux]
   -- Not precompiled: with it, elaborating `Levitate.Lockdown` failed to load this library
   -- (`symbol not found` for a culvert function). The suspected cause is that Lake loads this
   -- package's precompiled libraries before its dependencies'. Executables link everything

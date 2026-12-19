@@ -1,0 +1,86 @@
+module
+
+public import Domino
+public import Culvert
+
+/-!
+# Sockets
+
+A `Socket` is a byte stream that levitate reads and writes without knowing what carries it: a
+connection tunnelled through usbmuxd, a TLS session over another socket, a TCP connection from
+Lean's standard library, or one from a user-mode stack through a tunnel. A service written over
+a `Socket` runs over any of them.
+
+Any `Culvert.Transport` can be made a socket, and a socket is itself a `Culvert.Transport`, so
+TLS can run over any socket and the TLS session is a socket again. Layers nest: a service on a
+device can run over TLS, over a TCP connection, over a tunnel that is itself TLS over a usbmuxd
+connection.
+
+A socket is a record of the four operations rather than a type class, so that what carries it
+does not appear in the types of the clients built on it: a lockdown client keeps the same type
+when its connection switches to TLS.
+-/
+
+public section
+
+namespace Levitate
+
+open Std.Async
+
+/-- culvert can run TLS over a Unix domain socket from domino. -/
+instance : Culvert.Transport Domino.Socket.Client where
+  recv? := Domino.Socket.Client.recv?
+  sendAll := Domino.Socket.Client.sendAll
+  shutdown := Domino.Socket.Client.shutdown
+  close := Domino.Socket.Client.close
+
+/-- A TLS session can carry another TLS session. -/
+instance {α : Type} : Culvert.Transport (Culvert.Stream α) where
+  recv? := Culvert.Stream.recv?
+  sendAll := Culvert.Stream.sendAll
+  shutdown := Culvert.Stream.shutdown
+  close := Culvert.Stream.close
+
+/-- A reliable, ordered byte stream, whatever carries it. It supports one read and one write in
+flight, as `Culvert.Transport` does. -/
+structure Socket where
+  /-- Receive up to the given number of bytes, or `none` at the end of the stream. -/
+  recv? : UInt64 → Async (Option ByteArray)
+  /-- Send buffers in order, returning once the socket has accepted them. -/
+  sendAll : Array ByteArray → Async Unit
+  /-- Shut down the write side, leaving reads open. For TLS this also sends close_notify and
+  waits for the peer's. -/
+  shutdown : Async Unit
+  /-- Release the socket and interrupt outstanding operations. Idempotent. -/
+  close : IO Unit
+
+namespace Socket
+
+/-- A socket over any transport culvert can use. -/
+def of {α : Type} [Culvert.Transport α] (t : α) : Socket where
+  recv? := Culvert.Transport.recv? t
+  sendAll := Culvert.Transport.sendAll t
+  shutdown := Culvert.Transport.shutdown t
+  close := Culvert.Transport.close t
+
+/-- Send one buffer. -/
+def send (s : Socket) (bytes : ByteArray) : Async Unit :=
+  s.sendAll #[bytes]
+
+/-- culvert can run TLS over any socket. -/
+instance : Culvert.Transport Socket where
+  recv? := Socket.recv?
+  sendAll := Socket.sendAll
+  shutdown := Socket.shutdown
+  close := Socket.close
+
+/-- Switch the socket to TLS as `config` requires, returning the TLS session as a socket.
+`initialCiphertext` is what was already read from `s` after the plaintext ended. The session
+owns `s`: closing it closes `s`, and a failed handshake closes `s` too. -/
+def upgrade (s : Socket) (config : Culvert.ClientConfig)
+    (initialCiphertext : ByteArray := .empty) : Async Socket :=
+  Socket.of <$> Culvert.Stream.upgrade s config (initialCiphertext := initialCiphertext)
+
+end Socket
+
+end Levitate

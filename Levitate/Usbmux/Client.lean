@@ -27,14 +27,13 @@ structure Config where
 
 /-- A byte stream to a port on a device, tunnelled through usbmuxd. -/
 structure Connection where
-  /-- The socket to usbmuxd, which now carries the device's bytes. -/
-  socket : Domino.Socket.Client
-  /-- The stream over `socket`, holding any bytes the device sent with usbmuxd's reply. -/
+  /-- The stream over the socket to usbmuxd, which now carries the device's bytes. It holds any
+  bytes the device sent with usbmuxd's reply. -/
   stream : Stream
 
 /-- Close the connection. -/
 def Connection.close (c : Connection) : IO Unit :=
-  c.socket.close
+  c.stream.close
 
 /-- A connection to usbmuxd. -/
 structure Client where
@@ -60,7 +59,7 @@ def «open» (config : Config := {}) : LevitateM Client := do
       socket.close
       -- The first line only: the rest names a file, which is empty for a socket.
       throw (.usbmuxdUnreachable config.socketPath.toString ((toString e).splitOn "\n").head!)
-  return { config, socket, stream := ← Stream.ofSocket socket, nextTag := ← IO.mkRef 1,
+  return { config, socket, stream := ← Stream.ofSocket (Socket.of socket), nextTag := ← IO.mkRef 1,
            retired := ← IO.mkRef none }
 
 /-- The `retired` reasons under which the socket belongs to something else. -/
@@ -113,7 +112,7 @@ cannot be used afterwards. -/
 def connect (c : Client) (device : AttachmentId) (port : Port) : LevitateM Connection := do
   liftExcept (decodeConnect (← c.request (.connect device port)))
   c.retired.set (some "connect")
-  return { socket := c.socket, stream := c.stream }
+  return { stream := c.stream }
 
 end Client
 
