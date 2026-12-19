@@ -1,6 +1,8 @@
 module
 
 public import Plister
+public import Leavitate.Wire.Bytes
+public import Leavitate.Wire.Frame
 
 /-!
 # Leavitate.Wire
