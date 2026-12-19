@@ -40,10 +40,17 @@ inductive SessionState where
   | session
   deriving DecidableEq, Repr
 
-/-- What a client knows about its session: nothing without one, its identifier with one. -/
+/-- What a client knows about a session it has. -/
+structure Session where
+  /-- The session's identifier. -/
+  id : String
+  /-- The pair record that authenticated it, which services started in it use for TLS. -/
+  record : PairRecord
+
+/-- What a client knows about its session: nothing without one. -/
 def SessionData : SessionState → Type
   | .plain => Unit
-  | .session => String
+  | .session => Session
 
 /-- A connection to lockdown, with or without a session. -/
 structure Client (s : SessionState) where
@@ -131,24 +138,34 @@ def startSession (c : Client .plain) (record : PairRecord) : LevitateM (Client .
   c.retired.set (some "startSession")
   if !info.enableSSL then
     if c.config.allowPlaintextSession then
-      return { c with retired := ← IO.mkRef none, sessionData := info.sessionId }
+      return { c with retired := ← IO.mkRef none, sessionData := ⟨info.sessionId, record⟩ }
     c.closeTransport
     throw (.protocol (.unexpectedReply "StartSession did not enable TLS"))
   let early ← c.stream.takeBuffered
-  let tlsConfig : Culvert.ClientConfig := {
-    server := .pinned record.deviceCertificate
-    credential := some { certificate := record.hostCertificate, privateKey := record.hostPrivateKey }
-    handshakeTimeoutMs := c.config.handshakeTimeoutMs }
   let tls ← try
-      transport (c.stream.socket.upgrade tlsConfig (initialCiphertext := early))
+      transport (c.stream.socket.upgrade (record.tlsConfig c.config.handshakeTimeoutMs)
+        (initialCiphertext := early))
     catch e =>
       c.closeTransport
       throw e
   return { c with stream := ← Stream.ofSocket tls, retired := ← IO.mkRef none,
-                  sessionData := info.sessionId }
+                  sessionData := ⟨info.sessionId, record⟩ }
 
 /-- The session's identifier. -/
-def sessionId (c : Client .session) : String := c.sessionData
+def sessionId (c : Client .session) : String := c.sessionData.id
+
+/-- Start `service` on the device and connect to it. The device is reached through usbmuxd
+again, by UDID. If the device asks for it, the connection switches to TLS with the session's
+pair record before it is returned. Read the service through the stream and not its socket: the
+stream's buffer holds any bytes the service sent along with usbmuxd's reply. -/
+def startService (c : Client .session) (service : String) : LevitateM Stream := do
+  let info ← liftExcept (decodeStartService (← c.request (.startService service)))
+  let (_, conn) ← Usbmux.connect (some c.udid) info.port c.config.usbmux
+  unless info.enableSSL do return conn.stream
+  let early ← conn.stream.takeBuffered
+  let tls ← transport (conn.stream.socket.upgrade
+    (c.sessionData.record.tlsConfig c.config.handshakeTimeoutMs) (initialCiphertext := early))
+  Stream.ofSocket tls
 
 /-- Stop the session and close the connection (ADR 0002). -/
 def stopSession (c : Client .session) : LevitateM Unit := do
