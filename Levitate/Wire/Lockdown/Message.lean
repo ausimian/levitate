@@ -30,6 +30,9 @@ inductive Request where
   | startSession (hostId : String) (systemBUID : String)
   /-- End a session. -/
   | stopSession (sessionId : String)
+  /-- Start a service on the device, which then listens on a port of its own. Needs a
+  session. -/
+  | startService (service : String)
   deriving DecidableEq, Repr
 
 /-- The request's name, which the reply echoes. -/
@@ -38,6 +41,7 @@ def Request.name : Request → String
   | .getValue .. => "GetValue"
   | .startSession .. => "StartSession"
   | .stopSession _ => "StopSession"
+  | .startService _ => "StartService"
 
 /-- The request as the plist lockdown expects. -/
 def Request.toPlist (label : String) (r : Request) : Plist :=
@@ -50,6 +54,7 @@ where
       (domain.map (("Domain", Plist.string ·))).toArray ++ (key.map (("Key", Plist.string ·))).toArray
     | .startSession hostId buid => #[("HostID", .string hostId), ("SystemBUID", .string buid)]
     | .stopSession sessionId => #[("SessionID", .string sessionId)]
+    | .startService service => #[("Service", .string service)]
 
 /-- The bytes of a request frame. -/
 def Request.encode (label : String) (r : Request) : Except Error ByteArray := do
@@ -85,6 +90,21 @@ structure SessionInfo where
 /-- Read a `StartSession` reply. -/
 def decodeStartSession (p : Plist) : Except Error SessionInfo := do
   return { sessionId := ← field p "SessionID", enableSSL := (← field? p "EnableSessionSSL").getD false }
+
+/-- Where a service started by `StartService` listens. -/
+structure ServiceInfo where
+  /-- The service's port on the device. -/
+  port : Port
+  /-- Whether a connection to the service must switch to TLS before anything else. -/
+  enableSSL : Bool
+  deriving DecidableEq, Repr
+
+/-- Read a `StartService` reply. -/
+def decodeStartService (p : Plist) : Except Error ServiceInfo := do
+  let port : Nat ← field p "Port"
+  unless 0 < port ∧ port < 65536 do
+    throw (.protocol (.unexpectedReply s!"Port: {port} is not a port"))
+  return { port := ⟨port.toUInt16⟩, enableSSL := (← field? p "EnableServiceSSL").getD false }
 
 /-- Well-known properties of the global domain, each absent if the device did not report it. -/
 structure DeviceSummary where

@@ -36,6 +36,13 @@ instance : Repr PairRecord where
 
 namespace PairRecord
 
+/-- How to switch a connection to the device to TLS with this record: pin the device's
+certificate and present the host's. -/
+def tlsConfig (r : PairRecord) (handshakeTimeoutMs : UInt32) : Culvert.ClientConfig where
+  server := .pinned r.deviceCertificate
+  credential := some { certificate := r.hostCertificate, privateKey := r.hostPrivateKey }
+  handshakeTimeoutMs := handshakeTimeoutMs
+
 /-- Read a pair record from its plist bytes, binary or XML. -/
 def ofBytes (bytes : ByteArray) : Except Error PairRecord := do
   let p ← Wire.ofBytes bytes
