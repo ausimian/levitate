@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older runs. Other runs get their own
+# group, so every main commit is tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # culvert needs OpenSSL 3.5 or later, which ubuntu-latest lacks, so Linux
+        # runs in a Debian trixie container.
+        include:
+          - name: Debian trixie
+            runner: ubuntu-latest
+            container: debian:trixie
+          - name: macOS
+            runner: macos-latest
+            container: ''
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y build-essential ca-certificates curl git libssl-dev libzstd-dev openssl pkg-config python3 zlib1g-dev zstd
+      - uses: actions/checkout@v5
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkgconf openssl@3
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: leanprover/lean-action@v1
+        with:
+          auto-config: 'false'
+          use-github-cache: 'false'
+      - run: lake build
+      - run: lake test
