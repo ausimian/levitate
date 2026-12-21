@@ -34,6 +34,13 @@ lean_lib LevitateLockdown where
   globs := #[.andSubmodules `Levitate.Lockdown]
   -- Not precompiled, for the reason given for `LevitateUsbmux`.
 
+/-- An HTTP/1.1 server with protocol upgrade (WebSocket) support. It depends on no other levitate
+library, so it can move to a repository of its own: keep it that way. -/
+@[default_target]
+lean_lib LevitateHttp where
+  roots := #[`Updraft]
+  globs := #[.andSubmodules `Updraft]
+
 /-- The command-line tool's parsing and commands, kept apart from `Main` to be tested. -/
 @[default_target]
 lean_lib LevitateCli where
