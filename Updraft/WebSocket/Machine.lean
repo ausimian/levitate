@@ -114,14 +114,89 @@ inductive Machine.Step where
   | failed (code : UInt16) (reason : String) (reply : Option Frame)
 deriving Inhabited
 
-/-- A server's session: the bytes not yet read as frames, and the message being reassembled. -/
+/--
+Byte arrays that arrive one after another, kept apart until all have arrived and then joined once:
+appending each to the ones before would copy the bytes so far every time. Small arrays are gathered
+into chunks of at least `chunkSize` bytes as they arrive, so that many tiny arrays do not each keep
+an object alive, and empty ones are dropped. Each byte is copied at most twice: into a chunk, and
+when joined.
+-/
+structure Machine.Chunks where
+  /-- Chunks of at least `chunkSize` bytes, the latest first. -/
+  chunks : List ByteArray := []
+  /-- The arrays since the last chunk, the latest first: fewer than `chunkSize` bytes in all. -/
+  recent : List ByteArray := []
+  /-- The size of `recent`, in bytes. -/
+  recentSize : Nat := 0
+  /-- The size of all the arrays, in bytes. -/
+  size : Nat := 0
+deriving Inhabited
+
+namespace Machine.Chunks
+
+/-- How many bytes of small arrays are gathered into one chunk. -/
+def chunkSize : Nat := 4096
+
+/--
+`first`, then the arrays in `later` from the last to the first, joined into an array with room for
+`size` bytes.
+-/
+def joinReversed (first : ByteArray) (later : List ByteArray) (size : Nat) : ByteArray :=
+  later.reverse.foldl (· ++ ·) (ByteArray.emptyWithCapacity size ++ first)
+
+/-- Adds `bytes` after the arrays so far. -/
+def push (c : Chunks) (bytes : ByteArray) : Chunks :=
+  if bytes.isEmpty then c else
+  let recent := bytes :: c.recent
+  let recentSize := c.recentSize + bytes.size
+  let size := c.size + bytes.size
+  if recentSize < chunkSize then { c with recent, recentSize, size }
+  else
+    let chunk := match recent with
+      | [bytes] => bytes
+      | recent => joinReversed .empty recent recentSize
+    { chunks := chunk :: c.chunks, recent := [], recentSize := 0, size }
+
+/-- `first`, then the arrays in the order they arrived, joined. -/
+def join (c : Chunks) (first : ByteArray := .empty) : ByteArray :=
+  joinReversed first (c.recent ++ c.chunks) (first.size + c.size)
+
+end Machine.Chunks
+
+/-- The fragments so far of a message that has not ended. -/
+structure Machine.Fragments where
+  /-- Whether the message is text. -/
+  text : Bool
+  /-- The fragments' payloads. -/
+  payloads : Machine.Chunks
+deriving Inhabited
+
+/--
+A server's session: the bytes not yet read as frames, and the message being reassembled.
+
+As long as the machine is stepped after each `feed`, as a session does, it copies each byte it
+receives a bounded number of times. Frames are read from `buffer` at `offset`, so reading one does
+not copy the bytes after it. Bytes that arrive while a frame is incomplete wait in `pending`, and
+join `buffer` once the frame is whole, so a frame that arrives over many reads is copied once, not
+once per read. Appending to `buffer` in place is no option: a session keeps its machine in an
+`IO.Ref` that its tasks share, and there each append copied the whole buffer.
+-/
 structure Machine where
   /-- How frames are read. -/
   config : Machine.Config := {}
-  /-- Bytes received and not yet decoded. -/
+  /-- Bytes received, of which those from `offset` on are not yet decoded. -/
   buffer : ByteArray := .empty
-  /-- The fragments so far of a message that has not ended: whether it is text, and its bytes. -/
-  fragments : Option (Bool × ByteArray) := none
+  /-- How many bytes at the front of `buffer` have been decoded: at most its size. -/
+  offset : Nat := 0
+  /-- Bytes received after those in `buffer`. -/
+  pending : Machine.Chunks := {}
+  /--
+  How many bytes from `offset` the frame being read takes, once its header has arrived, else 0.
+  Until that many have arrived, new bytes wait in `pending`.
+  -/
+  frameSize : Nat := 0
+  /-- The fragments so far of a message that has not ended. -/
+  fragments : Option Machine.Fragments := none
   /-- Where the closing handshake is. -/
   phase : Machine.Phase := .open
 deriving Inhabited
@@ -135,9 +210,27 @@ def new (config : Config := {}) : Machine := { config }
 def decodeConfig (m : Machine) : DecodeConfig :=
   { role := .server, maxPayload := m.config.maxMessage, allowedRsv := 0 }
 
-/-- Adds bytes received from the client. Once the session has ended, they are dropped. -/
+/-- Moves the pending bytes into the buffer, dropping the bytes already decoded. -/
+def collect (m : Machine) : Machine :=
+  let undecoded := m.buffer.extract m.offset m.buffer.size
+  let buffer := match undecoded.isEmpty, m.pending.recent, m.pending.chunks with
+    | true, [bytes], [] | true, [], [bytes] => bytes
+    | _, _, _ => m.pending.join undecoded
+  { m with buffer, offset := 0, pending := {} }
+
+/--
+Adds bytes received from the client. Once the session has ended, they are dropped. While the frame
+being read is incomplete, they wait in `pending`.
+-/
 def feed (m : Machine) (bytes : ByteArray) : Machine :=
-  if m.phase == .closed then m else { m with buffer := m.buffer ++ bytes }
+  if m.phase == .closed then m else
+  let m := { m with pending := m.pending.push bytes }
+  if m.buffer.size - m.offset + m.pending.size < m.frameSize then m else m.collect
+
+/-- The machine once the session has ended: it holds no bytes and no message. -/
+def ended (m : Machine) : Machine :=
+  { m with phase := .closed, buffer := .empty, offset := 0, pending := {}, frameSize := 0,
+           fragments := none }
 
 /--
 Ends the session because the client broke the protocol: the server sends a close frame with `code`
@@ -146,7 +239,7 @@ sends no other.
 -/
 def fail (m : Machine) (code : UInt16) (reason : String) : Machine × Step :=
   let reply := if m.phase == .open then some (closeFrame code reason) else none
-  ({ m with phase := .closed, buffer := .empty, fragments := none }, .failed code reason reply)
+  (m.ended, .failed code reason reply)
 
 /--
 Starts the closing handshake from the server's side: returns the close frame to send. Until the
@@ -161,7 +254,7 @@ def close (m : Machine) (code : UInt16) (reason : String := "") : Machine × Opt
 
 /-- Ends the session at once, without a closing handshake: the connection ended or timed out. -/
 def abort (m : Machine) : Machine :=
-  { m with phase := .closed, buffer := .empty, fragments := none }
+  m.ended
 
 /-- The status code that answers a framing error. -/
 def errorCode : Error → UInt16
@@ -199,7 +292,7 @@ def onClose (m : Machine) (payload : ByteArray) : Machine × Step :=
   | .error (code, reason) => m.fail code reason
   | .ok peer =>
     let started := m.phase == .closing
-    let m := { m with phase := .closed, buffer := .empty, fragments := none }
+    let m := m.ended
     let (code, reason) := match peer with
       | some (code, reason) => (some code, reason)
       | none => (none, "")
@@ -214,15 +307,15 @@ def onClose (m : Machine) (payload : ByteArray) : Machine × Step :=
 def onData (m : Machine) (frame : Frame) : Machine × Step :=
   match frame.opcode, m.fragments with
   | .continuation, none => m.fail CloseCode.protocolError "a continuation frame with no message"
-  | .continuation, some (text, data) =>
-    let data := data ++ frame.payload
-    if data.size > m.config.maxMessage then
+  | .continuation, some f =>
+    let f := { f with payloads := f.payloads.push frame.payload }
+    if f.payloads.size > m.config.maxMessage then
       m.fail CloseCode.tooBig "the message is too large"
     else if frame.fin then
-      match toMessage text data with
+      match toMessage f.text f.payloads.join with
       | .ok msg => ({ m with fragments := none }, .message msg)
       | .error code => m.fail code "a text message that is not UTF-8"
-    else ({ m with fragments := some (text, data) }, .skip)
+    else ({ m with fragments := some f }, .skip)
   | _, some _ => m.fail CloseCode.protocolError "a new message before the last one ended"
   | opcode, none =>
     let text := opcode == .text
@@ -230,7 +323,9 @@ def onData (m : Machine) (frame : Frame) : Machine × Step :=
       match toMessage text frame.payload with
       | .ok msg => (m, .message msg)
       | .error code => m.fail code "a text message that is not UTF-8"
-    else ({ m with fragments := some (text, frame.payload) }, .skip)
+    else
+      let f := { text, payloads := ({} : Chunks).push frame.payload }
+      ({ m with fragments := some f }, .skip)
 
 /-- Handles a frame the client sent. -/
 def onFrame (m : Machine) (frame : Frame) : Machine × Step :=
@@ -241,16 +336,27 @@ def onFrame (m : Machine) (frame : Frame) : Machine × Step :=
   | .pong => (m, .skip)
   | _ => if m.phase == .open then m.onData frame else (m, .skip)
 
+/-- How many bytes from `offset` the next frame takes, if its header is in the buffer, else 0. -/
+def nextFrameSize (m : Machine) : Nat :=
+  match parseHeader m.decodeConfig
+      (m.buffer.extract m.offset (m.offset + maxHeaderSize)).data.toList with
+  | .ok (some h) => h.size + h.length
+  | _ => 0
+
 /--
 Reads the next frame from the bytes fed so far, and says what to do about it. Returns `.more` when
 they hold no whole frame, and once the session has ended.
 -/
 def step (m : Machine) : Machine × Step :=
   if m.phase == .closed then (m, .more) else
-  match decode m.decodeConfig m.buffer with
+  match decodeAt m.decodeConfig m.buffer m.offset with
   | .error e => m.fail (errorCode e) (toString e)
-  | .ok none => (m, .more)
-  | .ok (some (frame, n)) => { m with buffer := m.buffer.extract n m.buffer.size }.onFrame frame
+  | .ok none => ({ m with frameSize := m.nextFrameSize }, .more)
+  | .ok (some (frame, n)) =>
+    -- Once every byte is decoded, the buffer is let go rather than kept until more arrive.
+    let m := if m.offset + n == m.buffer.size then { m with buffer := .empty, offset := 0 }
+      else { m with offset := m.offset + n }
+    { m with frameSize := 0 }.onFrame frame
 
 end Machine
 
