@@ -11,6 +11,9 @@ device properties.
   devices being attached and detached.
 - `Levitate.Lockdown`: the lockdown client.
 - `levitate`: the command-line tool.
+- `Updraft` (library `LevitateHttp`): an HTTP/1.1 server that serves requests and protocol
+  upgrades such as WebSocket on one port. It depends on nothing else in levitate, so it can move
+  to a repository of its own.
 
 See [GLOSSARY.md](GLOSSARY.md) for the domain language and [docs/adr](docs/adr) for decisions.
 
@@ -59,6 +62,53 @@ events until `unsubscribe`, or until the listener is closed or usbmuxd ends its 
 then gives the reason. Subscribers pull events from their own channel instead of registering
 callbacks, so nothing can form a reference cycle with the listener: see
 [ADR 0004](docs/adr/0004-subscriptions-are-pull-channels.md).
+
+## Serving HTTP and upgrades
+
+`Updraft.Server.serve` runs the stdlib's `Std.Http.Server.Handler`s unchanged. To upgrade a
+connection, a handler returns a `101 Switching Protocols` response carrying an `UpgradeCallback`;
+once the `101` head is written, the callback gets the connection as an `UpgradedStream`, a
+`Transport` that first yields any bytes the client sent after the request. A generic upgrade, for
+a protocol `myproto` the client offers:
+
+```lean
+open Std Std.Http
+
+/-- Whether `req` asks to switch to `myproto` (RFC 9110 §7.8). -/
+def asksForMyProto (req : Request Body.Stream) : Bool :=
+  let headers := req.line.headers
+  -- Every line must parse, as it would once combined into one comma-separated field.
+  let connections := ((headers.getAll? (.ofString! "connection")).getD #[]).mapM Header.Connection.parse
+  connections.any (·.any (·.containsToken "upgrade")) &&
+    headers.get? (.ofString! "upgrade") == some (.ofString! "myproto")
+
+let handler := Std.Http.Server.Handler.ofFn fun req => do
+  if asksForMyProto req then
+    let res ← Response.new
+      |>.upgrade (fun stream => speakMyProto stream)
+      |>.header! "Upgrade" "myproto" |>.header! "Connection" "Upgrade"
+      |>.empty
+    return { res with body := Body.Any.ofBody res.body }
+  else
+    let res ← Response.ok |>.text "hello"
+    return { res with body := Body.Any.ofBody res.body }
+let server ← Updraft.Server.serve addr handler
+```
+
+A WebSocket upgrade also needs the opening handshake (RFC 6455 §4), such as answering
+`Sec-WebSocket-Key` with `Sec-WebSocket-Accept`, which needs SHA-1 and base64. Neither library
+provides that yet: `Updraft.WebSocket` covers frames only.
+
+The callback runs in the connection's cancellation context and holds its connection slot until
+it returns. Server shutdown cancels that context but does not interrupt the callback, which must
+watch it (for example with `ContextAsync.doneSelector`) and return. The server refuses an upgrade
+of an HTTP/1.0 request or of a request with a body with `500`, without calling the callback. The
+handler checks the negotiation itself: that the request asked for an upgrade, and offered the
+protocol the handler switches to (RFC 9110 §7.8).
+
+The server is a fork of the stdlib's connection loop and accept loop (Lean v4.37.1), changed only
+where marked `FORK:`, since the stdlib server answers every 1xx final response with `500` and
+always closes the socket when the HTTP exchange ends.
 
 ## Tests
 

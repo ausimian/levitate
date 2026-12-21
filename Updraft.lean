@@ -1,6 +1,7 @@
 module
 
 public import Updraft.Server
+public import Updraft.Upgrade
 
 /-!
 # Updraft
