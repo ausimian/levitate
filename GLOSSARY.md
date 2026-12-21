@@ -96,3 +96,16 @@ _Avoid_: watcher, monitor
 One consumer's stream of device events from a listener. It starts with
 an attach event for each device attached when it subscribed.
 _Avoid_: observer, callback, handler
+
+## Serving HTTP and WebSocket
+
+**Upgraded Stream**:
+An HTTP connection handed over after a `101 Switching Protocols`
+response, to speak another protocol such as WebSocket.
+_Avoid_: raw socket, hijacked connection
+
+**WebSocket Session**:
+The exchange of WebSocket messages over one upgraded stream, from the
+`101` response to the closing handshake. Not a lockdown session: say
+"WebSocket session" wherever the two could be confused.
+_Avoid_: socket, channel

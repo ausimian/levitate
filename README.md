@@ -14,9 +14,14 @@ device properties.
 - `Updraft` (library `LevitateHttp`): an HTTP/1.1 server that serves requests and protocol
   upgrades such as WebSocket on one port. It depends on nothing else in levitate, so it can move
   to a repository of its own.
-- `Updraft.WebSocket` (library `LevitateWebSocket`): a pure WebSocket frame codec (RFC 6455 §5),
-  independent of the HTTP server, with proofs that frames round-trip and that decoding does not
-  depend on how the byte stream is chunked. Like levitate's own, the proofs cover framing only.
+- `Updraft.WebSocket` (library `LevitateWebSocket`): the WebSocket protocol (RFC 6455), pure and
+  independent of the HTTP server: the frame codec, SHA-1 and base64 for the opening handshake, and
+  the session machine that reassembles messages and runs the closing handshake. Proofs show that
+  frames and base64 round-trip and that decoding frames does not depend on how the byte stream is
+  chunked; SHA-1 is checked against the standard vectors.
+- `Updraft.WebSocketServer` (library `LevitateWebSocketServer`): WebSocket over the HTTP server, the
+  opening handshake and sessions over upgraded connections. It joins the two libraries above, which
+  do not depend on each other: see [ADR 0005](docs/adr/0005-websocket-server-library-and-close-codes.md).
 
 See [GLOSSARY.md](GLOSSARY.md) for the domain language and [docs/adr](docs/adr) for decisions.
 
@@ -98,10 +103,6 @@ let handler := Std.Http.Server.Handler.ofFn fun req => do
 let server ← Updraft.Server.serve addr handler
 ```
 
-A WebSocket upgrade also needs the opening handshake (RFC 6455 §4), such as answering
-`Sec-WebSocket-Key` with `Sec-WebSocket-Accept`, which needs SHA-1 and base64. Neither library
-provides that yet: `Updraft.WebSocket` covers frames only.
-
 The callback runs in the connection's cancellation context and holds its connection slot until
 it returns. Server shutdown cancels that context but does not interrupt the callback, which must
 watch it (for example with `ContextAsync.doneSelector`) and return. The server refuses an upgrade
@@ -112,6 +113,28 @@ protocol the handler switches to (RFC 9110 §7.8).
 The server is a fork of the stdlib's connection loop and accept loop (Lean v4.37.1), changed only
 where marked `FORK:`, since the stdlib server answers every 1xx final response with `500` and
 always closes the socket when the HTTP exchange ends.
+
+## Serving WebSocket
+
+`Updraft.WebSocketServer.accept` answers a WebSocket upgrade request. It checks the opening
+handshake and refuses an invalid one with `400`, or `426` for a version other than 13, closing the
+connection without calling the session function. Otherwise it answers with `101`, and the function runs over the
+session once the server has written it:
+
+```lean
+let handler := Std.Http.Server.Handler.ofFn fun req =>
+  Updraft.WebSocketServer.accept req fun session => do
+    while true do
+      let some msg ← session.receive | break
+      session.send msg
+```
+
+`receive` returns the next whole message, answers pings, and runs the closing handshake. It returns
+`none` once the session has ended: the client closed it, broke the protocol (closed with `1002`,
+`1007` for text that is not UTF-8, or `1009` for a message over the limit), or the server is
+shutting down (closed with `1001`). When the session function returns, the session is closed with
+`1000`, or with `1011` if it throws. A handler can agree on a subprotocol the client offers with
+`Options.selectProtocol`. No extension, such as `permessage-deflate`, is agreed on.
 
 ## Tests
 
