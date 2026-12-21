@@ -231,6 +231,43 @@ def machine : TestM Unit := do
       (m, acc ++ more)) (Machine.new, #[])
   checkEq "frames fed a byte at a time arrive whole" byteAtATime.2
     #["text Hello", "send Updraft.WebSocket.Opcode.pong #[]"]
+  -- Each read ends partway through a frame, after whole frames the machine reads first.
+  let texts := ["one", "two", "three", "four", "five"]
+  let wire := texts.foldl (fun acc t => acc ++ clientFrame { opcode := .text, payload := t.toUTF8 })
+    .empty
+  let reads := [0, 9, 25, 26, 40, wire.size]
+  let (_, split) := (reads.zip reads.tail).foldl (fun (m, acc) (i, j) =>
+      let (m, more) := run m (wire.extract i j)
+      (m, acc ++ more)) (Machine.new, #[])
+  checkEq "frames split across reads arrive whole and in order" split
+    (texts.map (s!"text {·}")).toArray
+  let payload : ByteArray := ⟨(Array.range (1024 * 1024)).map (·.toUInt8)⟩
+  let chunks := (List.range (payload.size / 64)).map fun i => payload.extract (64 * i) (64 * i + 64)
+  let frames := chunks.zipIdx.map fun (chunk, i) =>
+    { fin := i + 1 == chunks.length, opcode := if i == 0 then .binary else .continuation,
+      payload := chunk : Frame }
+  checkEq "a message of many fragments is reassembled in order" (steps frames)
+    #[stepName (.message (.binary payload))]
+  let wire :=
+    clientFrame { opcode := .binary, payload } ++ clientFrame { opcode := .text, payload := hello }
+  let (_, inReads) := (List.range (wire.size / 64 + 1)).foldl (fun (m, acc) i =>
+      let (m, more) := run m (wire.extract (64 * i) (64 * i + 64))
+      (m, acc ++ more)) (Machine.new, #[])
+  checkEq "a frame that arrives over many reads is read whole" inReads
+    #[stepName (.message (.binary payload)), "text Hello"]
+  let fragment := clientFrame { fin := false, opcode := .binary, payload := hello }
+  let empty := clientFrame { fin := false, opcode := .continuation }
+  let (m, _) := run Machine.new ((List.replicate 1000 empty).foldl (· ++ ·) fragment)
+  checkEq "empty fragments are not kept"
+    (m.fragments.map fun f => f.payloads.chunks.length + f.payloads.recent.length) (some 1)
+  let big := payload.extract 0 65536
+  let wire := clientFrame { opcode := .binary, payload := big }
+  let (m, _) := (List.range (wire.size - 1)).foldl (fun (m, _) i => run m (wire.extract i (i + 1)))
+    (Machine.new, #[])
+  checkEq "a frame read a byte at a time is held in few arrays"
+    (m.pending.chunks.length, decide (m.pending.recentSize < Machine.Chunks.chunkSize)) (15, true)
+  checkEq "and arrives whole" (run m (wire.extract (wire.size - 1) wire.size)).2
+    #[stepName (.message (.binary big))]
   let reason := "a text message that is not UTF-8"
   checkEq "text that is not UTF-8 closes with 1007"
     (steps [{ opcode := .text, payload := bytes [0xC3, 0x28] }]) #[failedWith 1007 reason]
@@ -255,6 +292,20 @@ def machine : TestM Unit := do
   checkEq "nothing is read after a failure"
     (steps [{ opcode := .continuation }, { opcode := .text, payload := hello }])
     #[failedWith 1002 "a continuation frame with no message"]
+
+/-- Byte arrays gathered as they arrive, and joined once. -/
+def chunks : TestM Unit := do
+  let arrays := (List.range 10000).map fun i => ByteArray.mk #[i.toUInt8]
+  let c := (arrays.intersperse .empty).foldl Machine.Chunks.push {}
+  checkEq "tiny arrays are gathered into chunks, and empty ones dropped"
+    (c.chunks.length, c.recent.length, c.size) (2, 10000 - 2 * Machine.Chunks.chunkSize, 10000)
+  checkEq "the arrays are joined in order" (c.join hello).data
+    (arrays.foldl (· ++ ·) hello).data
+  let large := ByteArray.mk (Array.replicate (2 * Machine.Chunks.chunkSize) 7)
+  let c := [hello, large, hello].foldl Machine.Chunks.push {}
+  checkEq "a large array joins the small ones before it in a chunk"
+    (c.chunks.map (·.size), c.recent.length) ([large.size + hello.size], 1)
+  checkEq "and joined in order" c.join.data (hello ++ large ++ hello).data
 
 /-- The closing handshake, and the close codes a peer may send. -/
 def closing : TestM Unit := do
@@ -297,6 +348,7 @@ def all : TestM Unit := do
   base64
   accept
   machine
+  chunks
   closing
 
 end LevitateTests.WebSocket
