@@ -136,6 +136,10 @@ shutting down (closed with `1001`). When the session function returns, the sessi
 `1000`, or with `1011` if it throws. A handler can agree on a subprotocol the client offers with
 `Options.selectProtocol`. No extension, such as `permessage-deflate`, is agreed on.
 
+A frame that takes longer than `SessionConfig.writeTimeout` to write, 30 seconds by default, ends the
+session without a closing handshake: `send` throws and `receive` returns `none`. So a client that
+stops reading cannot hold a session, or the server's shutdown, indefinitely.
+
 ## Tests
 
 `lake test` runs the suite against fake servers. With a trusted device attached by USB,
