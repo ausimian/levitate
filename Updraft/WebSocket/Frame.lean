@@ -15,6 +15,8 @@ The theorems at the end are what a reader of a byte stream relies on:
   is `Valid` for the decoder.
 * `decode_append_frame`, `decode_append_error`: more bytes never change a frame or an error
   `decode` has found.
+* `decodeAt_eq_decode`: decoding from an offset into the bytes reads what decoding the bytes from
+  there on would, so a reader need not copy what remains after each frame.
 * `decode_prefix`: every strict prefix of a frame asks for more bytes, so a reader that waits for
   more input never stops early or fails on a frame that is still arriving.
 * `applyMask_applyMask`, `Opcode.ofCode?_code`, `parseClosePayload_closePayload`: masking undoes
@@ -293,6 +295,20 @@ def decode (config : DecodeConfig) (bytes : ByteArray) : Except Error (Option (F
       let payload := maskPayload h.mask (bytes.extract h.size (h.size + h.length))
       .ok (some ({ fin := h.fin, rsv := h.rsv, opcode := h.opcode, payload }, h.size + h.length))
 
+/-- Decodes the frame that starts `start` bytes into `bytes`, as `decode` does the bytes from there
+on (`decodeAt_eq_decode`), but without copying them first. The number of bytes the frame took
+counts from `start`. -/
+def decodeAt (config : DecodeConfig) (bytes : ByteArray) (start : Nat) :
+    Except Error (Option (Frame × Nat)) :=
+  match parseHeader config (bytes.extract start (start + maxHeaderSize)).data.toList with
+  | .error e => .error e
+  | .ok none => .ok none
+  | .ok (some h) =>
+    if bytes.size < start + h.size + h.length then .ok none
+    else
+      let payload :=
+        maskPayload h.mask (bytes.extract (start + h.size) (start + h.size + h.length))
+      .ok (some ({ fin := h.fin, rsv := h.rsv, opcode := h.opcode, payload }, h.size + h.length))
 
 /-- The payload of a close frame with a status code and a reason (RFC 6455 §5.5.1). The reason
 must keep the payload within 125 bytes. -/
@@ -797,6 +813,32 @@ theorem decode_prefix {config : DecodeConfig} {bytes : ByteArray} {frame : Frame
     · simp only [hks, ↓reduceIte]
     · simp only [hks, ↓reduceIte, ByteArray.size_extract]
       split <;> first | rfl | omega
+
+/-- `decodeAt` reads what `decode` reads from the bytes after `start`. -/
+theorem decodeAt_eq_decode (config : DecodeConfig) (bytes : ByteArray) {start : Nat}
+    (h : start ≤ bytes.size) :
+    decodeAt config bytes start = decode config (bytes.extract start bytes.size) := by
+  have hhead : (bytes.extract start bytes.size).extract 0 maxHeaderSize =
+      bytes.extract start (start + maxHeaderSize) := by
+    rw [ByteArray.extract_extract]
+    ext1
+    simp only [Nat.add_zero, ByteArray.data_extract]
+    rw [Array.extract_eq_extract_right]
+    simp
+    omega
+  unfold decodeAt decode
+  rw [hhead]
+  split
+  · rfl
+  · rfl
+  · rename_i hd _
+    have hs : (bytes.extract start bytes.size).size = bytes.size - start := by simp
+    rw [hs]
+    by_cases hlt : bytes.size < start + hd.size + hd.length
+    · simp only [hlt, ↓reduceIte, show bytes.size - start < hd.size + hd.length by omega]
+    · simp only [hlt, show ¬bytes.size - start < hd.size + hd.length by omega, ↓reduceIte]
+      simp only [ByteArray.extract_extract, Nat.add_assoc,
+        Nat.min_eq_left (show start + (hd.size + hd.length) ≤ bytes.size by omega)]
 
 theorem fromUTF8?_toUTF8 (s : String) : String.fromUTF8? s.toUTF8 = some s := by
   simp [String.fromUTF8?, String.toUTF8, String.fromUTF8, s.isValidUTF8]
