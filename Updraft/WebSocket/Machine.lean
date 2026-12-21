@@ -174,11 +174,11 @@ deriving Inhabited
 /--
 A server's session: the bytes not yet read as frames, and the message being reassembled.
 
-As long as the machine is stepped after each `feed`, as a session does, the bytes it copies are
-proportional to those it receives. Frames are read from `buffer` at `offset`, and the bytes decoded
-are dropped only once they are at least as many as those left, so reading a frame seldom copies the
-bytes after it. Bytes that arrive while a frame is incomplete wait in `pending`, and join `buffer`
-once the frame is whole, so a frame that arrives over many reads is copied once, not once per read.
+The bytes the machine copies are proportional to those it receives, however `feed` and `step` are
+interleaved. Frames are read from `buffer` at `offset`, and the bytes decoded are dropped only once
+they are at least as many as those left, so reading a frame seldom copies the bytes after it. Bytes
+fed wait in `pending` while the buffer still holds a whole frame, or the frame being read is known
+to be incomplete, so a frame that arrives over many reads is copied once, not once per read.
 Appending to `buffer` in place is no option: a session keeps its machine in an `IO.Ref` that its
 tasks share, and there each append copied the whole buffer.
 -/
@@ -220,13 +220,11 @@ def collect (m : Machine) : Machine :=
   { m with buffer, offset := 0, pending := {} }
 
 /--
-Adds bytes received from the client. Once the session has ended, they are dropped. While the frame
-being read is incomplete, they wait in `pending`.
+Adds bytes received from the client. Once the session has ended, they are dropped. They wait in
+`pending` until `step` needs them.
 -/
 def feed (m : Machine) (bytes : ByteArray) : Machine :=
-  if m.phase == .closed then m else
-  let m := { m with pending := m.pending.push bytes }
-  if m.buffer.size - m.offset + m.pending.size < m.frameSize then m else m.collect
+  if m.phase == .closed then m else { m with pending := m.pending.push bytes }
 
 /-- The machine once the session has ended: it holds no bytes and no message. -/
 def ended (m : Machine) : Machine :=
@@ -344,13 +342,8 @@ def nextFrameSize (m : Machine) : Nat :=
   | .ok (some h) => h.size + h.length
   | _ => 0
 
-/--
-Reads the next frame from the bytes fed so far, and says what to do about it. Returns `.more` when
-they hold no whole frame, and once the session has ended.
--/
-def step (m : Machine) : Machine × Step :=
-  if m.phase == .closed then (m, .more) else
-  match decodeAt m.decodeConfig m.buffer m.offset with
+/-- Says what to do about what decoding the buffer at `offset` gave. -/
+def onDecoded (m : Machine) : Except Error (Option (Frame × Nat)) → Machine × Step
   | .error e => m.fail (errorCode e) (toString e)
   | .ok none => ({ m with frameSize := m.nextFrameSize }, .more)
   | .ok (some (frame, n)) =>
@@ -362,6 +355,25 @@ def step (m : Machine) : Machine × Step :=
         { m with buffer := m.buffer.extract offset m.buffer.size, offset := 0 }
       else { m with offset }
     { m with frameSize := 0 }.onFrame frame
+
+/--
+Reads the next frame from the bytes fed so far, and says what to do about it. Returns `.more` when
+they hold no whole frame, and once the session has ended.
+
+It reads from the buffer first, and adds the pending bytes to it only once the buffer holds no whole
+frame, so each byte waits in `pending` once and is added to the buffer once.
+-/
+def step (m : Machine) : Machine × Step :=
+  if m.phase == .closed then (m, .more)
+  -- The frame being read is known to be incomplete: wait, without reading its header again.
+  else if m.buffer.size - m.offset + m.pending.size < m.frameSize then (m, .more)
+  else match decodeAt m.decodeConfig m.buffer m.offset with
+    | .ok none =>
+      if m.pending.size == 0 then m.onDecoded (.ok none)
+      else
+        let m := m.collect
+        m.onDecoded (decodeAt m.decodeConfig m.buffer m.offset)
+    | result => m.onDecoded result
 
 end Machine
 

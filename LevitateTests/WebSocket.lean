@@ -184,7 +184,8 @@ def clientFrame (frame : Frame) : ByteArray := encode frame (some rfcKey)
 def stepName : Machine.Step → String
   | .more => "more"
   | .message (.text t) => s!"text {t}"
-  | .message (.binary b) => s!"binary {b.data}"
+  | .message (.binary b) =>
+    if b.size ≤ 64 then s!"binary {b.data}" else s!"binary of {b.size} bytes, hash {hash b}"
   | .send f => s!"send {repr f.opcode} {f.payload.data}"
   | .skip => "skip"
   | .closed code reason reply =>
@@ -241,7 +242,8 @@ def machine : TestM Unit := do
       (m, acc ++ more)) (Machine.new, #[])
   checkEq "frames split across reads arrive whole and in order" split
     (texts.map (s!"text {·}")).toArray
-  let payload : ByteArray := ⟨(Array.range (1024 * 1024)).map (·.toUInt8)⟩
+  -- Bytes that differ from one 4 KiB block to the next, so that blocks out of order show.
+  let payload : ByteArray := ⟨(Array.range (1024 * 1024)).map fun i => (i + i / 4096).toUInt8⟩
   let chunks := (List.range (payload.size / 64)).map fun i => payload.extract (64 * i) (64 * i + 64)
   let frames := chunks.zipIdx.map fun (chunk, i) =>
     { fin := i + 1 == chunks.length, opcode := if i == 0 then .binary else .continuation,
@@ -270,9 +272,28 @@ def machine : TestM Unit := do
   let (m, _) := (List.range (wire.size - 1)).foldl (fun (m, _) i => run m (wire.extract i (i + 1)))
     (Machine.new, #[])
   checkEq "a frame read a byte at a time is held in few arrays"
-    (m.pending.chunks.length, decide (m.pending.recentSize < Machine.Chunks.chunkSize)) (15, true)
+    (decide (m.pending.chunks.length ≤ wire.size / Machine.Chunks.chunkSize),
+      decide (m.pending.recentSize < Machine.Chunks.chunkSize)) (true, true)
   checkEq "and arrives whole" (run m (wire.extract (wire.size - 1) wire.size)).2
     #[stepName (.message (.binary big))]
+  let frames : List Frame := [{ fin := false, opcode := .text, payload := "Hel".toUTF8 },
+    { opcode := .ping, payload := "p".toUTF8 }, { opcode := .continuation, payload := "lo".toUTF8 },
+    { opcode := .binary, payload := big }] ++
+    (List.range 100).map fun i => { opcode := .text, payload := s!"t{i}".toUTF8 }
+  let wire := frames.foldl (fun acc f => acc ++ clientFrame f) .empty
+  let whole := (run Machine.new wire).2
+  check "a mixed stream is read" (whole.size == 103)
+  for size in [1, 7, 64, 5000] do
+    let pieces := (List.range (wire.size / size + 1)).map fun i =>
+      wire.extract (size * i) (size * i + size)
+    checkEq s!"fed in {size}-byte pieces, then stepped, it reads the same"
+      (run (pieces.foldl Machine.feed Machine.new) .empty).2 whole
+    let (m, once) := pieces.foldl (fun (m, acc) piece =>
+        match (m.feed piece).step with
+        | (m, .more) | (m, .skip) => (m, acc)
+        | (m, step) => (m, acc.push (stepName step))) (Machine.new, #[])
+    checkEq s!"fed in {size}-byte pieces, stepped once after each, it reads the same"
+      (once ++ (run m .empty).2) whole
   let reason := "a text message that is not UTF-8"
   checkEq "text that is not UTF-8 closes with 1007"
     (steps [{ opcode := .text, payload := bytes [0xC3, 0x28] }]) #[failedWith 1007 reason]
@@ -300,7 +321,7 @@ def machine : TestM Unit := do
 
 /-- Byte arrays gathered as they arrive, and joined once. -/
 def chunks : TestM Unit := do
-  let arrays := (List.range 10000).map fun i => ByteArray.mk #[i.toUInt8]
+  let arrays := (List.range 10000).map fun i => ByteArray.mk #[(i + i / 4096).toUInt8]
   let c := (arrays.intersperse .empty).foldl Machine.Chunks.push {}
   checkEq "tiny arrays are gathered into chunks, and empty ones dropped"
     (c.chunks.length, c.recent.length, c.size) (2, 10000 - 2 * Machine.Chunks.chunkSize, 10000)
