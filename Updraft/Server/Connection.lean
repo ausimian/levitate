@@ -16,6 +16,7 @@ public import Std.Http.Protocol.H1
 public import Std.Http.Server.Config
 public import Std.Http.Server.Handler
 public import Std.Http.Server.Connection
+public import Updraft.Upgrade
 
 public section
 
@@ -251,6 +252,9 @@ private structure ConnectionState (β : Type) where
   dateSecond : Option Int := none
   /-- The current request was read to its end, or none has started. -/
   requestEnded : Bool := true
+  /-- FORK: the head of a `101` response, and the callback to hand the connection to once it is
+  written. -/
+  upgrade : Option (Response.Head × UpgradeCallback) := none
 
 /--
 Keeps `machine.date` current when `Config.generateDate` is set, formatting it at most once per
@@ -403,6 +407,23 @@ private def tryDrainBody [Body β]
     pure (machine.userClosedBody, none)
 
 /--
+FORK: why the connection cannot be handed over after the current request, or `none` if it can. A
+1xx response is forbidden for HTTP/1.0 (RFC 9110 §15.2). A request with a body is refused, since
+the body would have to be drained before the upgraded protocol starts, and upgrade requests such as
+WebSocket's have none.
+-/
+private def upgradeRefusal (machine : H1.Machine .receiving) : Option String :=
+  let head := machine.reader.messageHead
+  if head.version != .v11 then
+    some s!"the handler asked to upgrade a {head.version} request, which only HTTP/1.1 allows"
+  else if !(head.getSize true matches some (.fixed 0)) then
+    some "the handler asked to upgrade a request with a body"
+  -- Without a body, the reader has read nothing past the request head, whether it waits at the
+  -- empty body, finished it, or closed because the connection does not persist.
+  else
+    none
+
+/--
 Processes a single async I/O event and updates the connection state.
 Returns the updated state and `true` if the connection should be closed immediately.
 -/
@@ -477,6 +498,15 @@ private def handleRecvEvent
     else if res.line.status.isInformational then
       -- RFC 9110 §15.2: a 1xx response is interim, so it cannot end the exchange.
       if ¬(← Body.isClosed res.body) then Body.close res.body
+      -- FORK: a `101` that carries an `UpgradeCallback` hands the connection over, once `handle`
+      -- has written its head.
+      if res.line.status == .switchingProtocols then
+        if let some callback := res.extensions.get UpgradeCallback then
+          match upgradeRefusal state.machine with
+          | none => return ({ state with upgrade := some (res.line, callback) }, false)
+          | some reason =>
+            reportFailure handler reason
+            return ({ state with machine := state.machine.closeWithError .internalServerError }, false)
       reportFailure handler s!"the handler returned the interim status {res.line.status.toCode} as its final response"
       return ({ state with machine := state.machine.closeWithError .internalServerError }, false)
     else
@@ -600,16 +630,31 @@ private def linger [Transport α] (socket : α) (timeout : Millisecond.Offset) (
       break
 
 /--
+FORK: writes the head of a `101` response after any output already handed to the outbox, and waits
+until it is written. Returns `false` if a write failed or timed out.
+-/
+private def writeUpgradeHead [Transport α] (outbox : Outbox α) (head : Response.Head) :
+    Async Bool := do
+  unless ← outbox.awaitWritten do
+    return false
+  unless ← outbox.push (.empty |>.push (encodeUpgradeHead head)) do
+    return false
+  outbox.awaitWritten
+
+/--
 Runs the main request/response processing loop for a single connection.
 Drives the HTTP/1.1 state machine through four phases each iteration:
 hand output to the outbox, process H1 events, dispatch pending requests, poll for I/O.
+
+FORK: returns the callback and the stream to hand the connection to after a `101` response, with
+the socket left open; otherwise closes the socket and returns `none`.
 -/
 private def handle
     {σ : Type} [Transport α] [h : Handler σ]
     (connection : Connection α)
     (config : Config)
     (connectionContext : CancellationContext)
-    (handler : σ) : Async Unit := do
+    (handler : σ) : Async (Option (UpgradeCallback × UpgradedStream)) := do
 
   let _ : Body (Handler.ResponseBody σ) := Handler.responseBodyInstance
 
@@ -671,6 +716,22 @@ private def handle
       state := newState
       if shouldClose then break
 
+      -- FORK: after a `101` with a callback, the machine is not stepped again: write the head
+      -- and leave the loop, which also drops its timers.
+      if let some (head, _) := state.upgrade then
+        unless ← writeUpgradeHead outbox head do
+          reportWriteFailure handler outbox
+          state := { state with upgrade := none }
+        break
+
+  -- FORK: hand the connection over with the bytes read past the request, skipping the lingering
+  -- close and the socket close. No response stream or handler is left to clean up.
+  if let some (_, callback) := state.upgrade then
+    endRequestStream state "the connection was upgraded"
+    let input := state.machine.reader.input
+    let stream ← UpgradedStream.ofTransport socket (input.array.extract input.pos input.array.size)
+    return some (callback, stream)
+
   -- Clean up: close all open streams, finish writing, and close the socket.
   try
     endRequestStream state "the connection closed before the request body was complete"
@@ -692,6 +753,7 @@ private def handle
       linger socket config.lingeringTimeout config.maximumRecvSize.toUInt64 connectionContext
   finally
     Transport.close socket
+  return none
 
 end Connection
 
@@ -700,6 +762,10 @@ Handles request/response processing for a single connection using an `Async` han
 The library-level entry point for running a server is `Server.serve`.
 This function can be used with a `TCP.Socket` or any other type that implements
 `Transport` to build custom server loops.
+
+FORK: after a `101` response that carries an `UpgradeCallback`, the callback runs here, in the
+connection's context, and the stream is closed when it returns. An error it throws goes to
+`Handler.onFailure`.
 
 # Example
 
@@ -719,7 +785,11 @@ def serveConnection
     {σ : Type} [Transport t] [Handler σ]
     (client : t) (handler : σ)
     (config : Config) (extensions : Extensions := .empty) : ContextAsync Unit := do
-  (Connection.mk client { config := config.toH1Config } extensions)
-  |>.handle config (← ContextAsync.getContext) handler
+  let some (callback, stream) ← (Connection.mk client { config := config.toH1Config } extensions)
+    |>.handle config (← ContextAsync.getContext) handler
+    | return
+  try callback.onUpgrade stream
+  catch e => Connection.reportFailure handler e
+  finally stream.close
 
 end Updraft.Server
