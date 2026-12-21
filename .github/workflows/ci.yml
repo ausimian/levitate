@@ -37,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           apt-get update
-          apt-get install -y build-essential ca-certificates curl git libssl-dev libzstd-dev openssl pkg-config procps python3 zlib1g-dev zstd
+          apt-get install -y build-essential ca-certificates curl git libssl-dev libzstd-dev openssl pkg-config procps python3 python3-venv zlib1g-dev zstd
       - uses: actions/checkout@v5
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
@@ -50,3 +50,23 @@ jobs:
           use-github-cache: 'false'
       - run: lake build
       - run: lake test
+      - name: Interoperability tests
+        run: |
+          lake build websocket-echo
+          python3 -m venv .venv
+          .venv/bin/pip install 'websockets==15.0.1'
+          .venv/bin/python -m unittest -v Interop/test_websocket.py
+
+  # The Autobahn testsuite runs in Docker, which the Debian container job lacks, so it runs on the
+  # Ubuntu runner itself. The echo server needs only the stdlib, not OpenSSL.
+  autobahn:
+    name: autobahn
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: leanprover/lean-action@v1
+        with:
+          auto-config: 'false'
+          use-github-cache: 'false'
+      - run: lake build websocket-echo
+      - run: Interop/autobahn/run.sh
