@@ -255,6 +255,11 @@ def machine : TestM Unit := do
       (m, acc ++ more)) (Machine.new, #[])
   checkEq "a frame that arrives over many reads is read whole" inReads
     #[stepName (.message (.binary payload)), "text Hello"]
+  let large := clientFrame { opcode := .binary, payload }
+  let next := clientFrame { opcode := .text, payload := hello }
+  let (m, _) := run Machine.new (large ++ next.extract 0 1)
+  check "a frame read is not kept while the next arrives" (m.buffer.size < 64)
+  checkEq "and the next arrives whole" (run m (next.extract 1 next.size)).2 #["text Hello"]
   let fragment := clientFrame { fin := false, opcode := .binary, payload := hello }
   let empty := clientFrame { fin := false, opcode := .continuation }
   let (m, _) := run Machine.new ((List.replicate 1000 empty).foldl (· ++ ·) fragment)
