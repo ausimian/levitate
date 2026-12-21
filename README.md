@@ -14,6 +14,9 @@ device properties.
 - `Updraft` (library `LevitateHttp`): an HTTP/1.1 server that serves requests and protocol
   upgrades such as WebSocket on one port. It depends on nothing else in levitate, so it can move
   to a repository of its own.
+- `Updraft.WebSocket` (library `LevitateWebSocket`): a pure WebSocket frame codec (RFC 6455 §5),
+  independent of the HTTP server, with proofs that frames round-trip and that decoding does not
+  depend on how the byte stream is chunked. Like levitate's own, the proofs cover framing only.
 
 See [GLOSSARY.md](GLOSSARY.md) for the domain language and [docs/adr](docs/adr) for decisions.
 

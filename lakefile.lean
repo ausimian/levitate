@@ -39,7 +39,13 @@ library, so it can move to a repository of its own: keep it that way. -/
 @[default_target]
 lean_lib LevitateHttp where
   roots := #[`Updraft]
-  globs := #[.andSubmodules `Updraft]
+  globs := #[.one `Updraft, .one `Updraft.Upgrade, .andSubmodules `Updraft.Server]
+
+/-- The WebSocket frame codec: pure, with no I/O, and independent of the HTTP server. -/
+@[default_target]
+lean_lib LevitateWebSocket where
+  roots := #[`Updraft.WebSocket]
+  globs := #[.andSubmodules `Updraft.WebSocket]
 
 /-- The command-line tool's parsing and commands, kept apart from `Main` to be tested. -/
 @[default_target]
