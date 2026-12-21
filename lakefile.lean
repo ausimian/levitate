@@ -41,11 +41,19 @@ lean_lib LevitateHttp where
   roots := #[`Updraft]
   globs := #[.one `Updraft, .one `Updraft.Upgrade, .andSubmodules `Updraft.Server]
 
-/-- The WebSocket frame codec: pure, with no I/O, and independent of the HTTP server. -/
+/-- The WebSocket protocol: frames, the handshake's key, and the session machine. Pure, with no I/O,
+and independent of the HTTP server. -/
 @[default_target]
 lean_lib LevitateWebSocket where
   roots := #[`Updraft.WebSocket]
   globs := #[.andSubmodules `Updraft.WebSocket]
+
+/-- WebSocket over the HTTP server: the opening handshake, and sessions over upgraded connections.
+It joins `LevitateHttp` and `LevitateWebSocket`, which do not depend on each other. -/
+@[default_target]
+lean_lib LevitateWebSocketServer where
+  roots := #[`Updraft.WebSocketServer]
+  globs := #[.andSubmodules `Updraft.WebSocketServer]
 
 /-- The command-line tool's parsing and commands, kept apart from `Main` to be tested. -/
 @[default_target]
