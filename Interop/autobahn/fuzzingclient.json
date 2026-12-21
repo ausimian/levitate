@@ -1,0 +1,7 @@
+{
+  "outdir": "./reports",
+  "servers": [{"agent": "updraft", "url": "ws://HOST:9001"}],
+  "cases": ["*"],
+  "exclude-cases": ["12.*", "13.*"],
+  "exclude-agent-cases": {}
+}

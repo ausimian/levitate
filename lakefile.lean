@@ -66,6 +66,10 @@ lean_lib LevitateCli where
 lean_exe levitate where
   root := `Main
 
+/-- A WebSocket echo server, for interoperability tests with other clients. -/
+lean_exe «websocket-echo» where
+  root := `Interop.EchoServer
+
 lean_lib LevitateTests where
   globs := #[.submodules `LevitateTests]
 

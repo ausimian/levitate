@@ -143,6 +143,19 @@ shutting down (closed with `1001`). When the session function returns, the sessi
 to choose one of several. The device tests check the shape of what they read and print none of
 it.
 
+The interoperability tests run Python's [`websockets`](https://websockets.readthedocs.io) client
+against the echo server in `Interop/EchoServer.lean`:
+
+```
+lake build websocket-echo
+python3 -m venv .venv && .venv/bin/pip install 'websockets==15.0.1'
+.venv/bin/python -m unittest -v Interop/test_websocket.py
+```
+
+`Interop/autobahn/run.sh` runs the [Autobahn testsuite](https://github.com/crossbario/autobahn-testsuite)'s
+fuzzing client against it in Docker, covering framing, fragmentation, UTF-8 and close codes. CI runs
+both.
+
 ## Requirements
 
 - Lean `v4.37.1`.
