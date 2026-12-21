@@ -174,19 +174,20 @@ deriving Inhabited
 /--
 A server's session: the bytes not yet read as frames, and the message being reassembled.
 
-As long as the machine is stepped after each `feed`, as a session does, it copies each byte it
-receives a bounded number of times. Frames are read from `buffer` at `offset`, so reading one does
-not copy the bytes after it. Bytes that arrive while a frame is incomplete wait in `pending`, and
-join `buffer` once the frame is whole, so a frame that arrives over many reads is copied once, not
-once per read. Appending to `buffer` in place is no option: a session keeps its machine in an
-`IO.Ref` that its tasks share, and there each append copied the whole buffer.
+As long as the machine is stepped after each `feed`, as a session does, the bytes it copies are
+proportional to those it receives. Frames are read from `buffer` at `offset`, and the bytes decoded
+are dropped only once they are at least as many as those left, so reading a frame seldom copies the
+bytes after it. Bytes that arrive while a frame is incomplete wait in `pending`, and join `buffer`
+once the frame is whole, so a frame that arrives over many reads is copied once, not once per read.
+Appending to `buffer` in place is no option: a session keeps its machine in an `IO.Ref` that its
+tasks share, and there each append copied the whole buffer.
 -/
 structure Machine where
   /-- How frames are read. -/
   config : Machine.Config := {}
   /-- Bytes received, of which those from `offset` on are not yet decoded. -/
   buffer : ByteArray := .empty
-  /-- How many bytes at the front of `buffer` have been decoded: at most its size. -/
+  /-- How many bytes at the front of `buffer` have been decoded: 0, or fewer than half its size. -/
   offset : Nat := 0
   /-- Bytes received after those in `buffer`. -/
   pending : Machine.Chunks := {}
@@ -353,9 +354,13 @@ def step (m : Machine) : Machine × Step :=
   | .error e => m.fail (errorCode e) (toString e)
   | .ok none => ({ m with frameSize := m.nextFrameSize }, .more)
   | .ok (some (frame, n)) =>
-    -- Once every byte is decoded, the buffer is let go rather than kept until more arrive.
-    let m := if m.offset + n == m.buffer.size then { m with buffer := .empty, offset := 0 }
-      else { m with offset := m.offset + n }
+    -- The decoded bytes are dropped once they are at least as many as those left, so that a frame
+    -- read is not kept while the next arrives, and dropping them copies no more than it frees.
+    let offset := m.offset + n
+    let m := if offset == m.buffer.size then { m with buffer := .empty, offset := 0 }
+      else if 2 * offset ≥ m.buffer.size then
+        { m with buffer := m.buffer.extract offset m.buffer.size, offset := 0 }
+      else { m with offset }
     { m with frameSize := 0 }.onFrame frame
 
 end Machine
