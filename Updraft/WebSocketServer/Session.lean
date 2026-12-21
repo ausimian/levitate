@@ -1,6 +1,7 @@
 module
 
 public import Std.Async.ContextAsync
+public import Std.Sync.CancellationToken
 public import Std.Sync.Semaphore
 public import Std.Http.Data
 public import Updraft.Upgrade
@@ -31,6 +32,12 @@ structure SessionConfig where
   peer to close its side after a protocol error, before closing the stream anyway.
   -/
   closeTimeout : Nat := 5000
+  /--
+  How long, in milliseconds, writing a frame may take before the session is ended without a closing
+  handshake, so that a client that stops reading cannot hold it. A message is one frame, so a large
+  one sent to a slow client must be written within this time.
+  -/
+  writeTimeout : Nat := 30000
   /-- How many bytes to read from the stream at a time. -/
   readSize : UInt64 := 65536
 deriving Inhabited
@@ -44,8 +51,10 @@ structure Session where
   private machine : IO.Ref Machine
   /-- Held while a frame is written, so that frames written by different tasks do not interleave. -/
   private writeLock : Semaphore
-  /-- When the server sent its close frame, the time by which the peer's must arrive. -/
+  /-- Once the server starts writing its close frame, the time by which the peer's must arrive. -/
   private deadline : IO.Ref (Option Nat)
+  /-- Cancelled once the session is aborted: nothing more is written, and a waiting read ends. -/
+  private aborted : CancellationToken
   /-- How the session behaves. -/
   private config : SessionConfig
   /-- The head of the request that opened the session. -/
@@ -63,24 +72,67 @@ def new (stream : UpgradedStream) (request : Request.Head) (protocol : Option St
     machine := ← IO.mkRef (Machine.new config.machine)
     writeLock := ← Semaphore.new 1
     deadline := ← IO.mkRef none
+    aborted := ← CancellationToken.new
   }
+
+/--
+Ends the session at once, because the stream ended or failed, or a write or the close timed out. Any
+task may call it: a read the receiving task is waiting for ends.
+-/
+private def abort (s : Session) : Async Unit := do
+  s.machine.modify Machine.abort
+  s.aborted.cancel
+  s.stream.close
+
+/-- A selector that fires once `task` finishes. -/
+private def taskSelector (task : AsyncTask Unit) : Selector Unit where
+  tryFn := do
+    if ← IO.hasFinished task then return some () else return none
+  registerFn waiter :=
+    BaseIO.chainTask (sync := true) task fun _ =>
+      waiter.race (pure ()) (fun promise => promise.resolve (.ok ()))
+  unregisterFn := pure ()
+
+/--
+Sends `bytes`, or aborts the session and throws if that takes longer than `timeout` milliseconds.
+The abandoned send is not waited for: closing the stream cancels it.
+-/
+private def sendWithin (s : Session) (bytes : ByteArray) (timeout : Nat) : Async Unit := do
+  let sending : AsyncTask Unit ← EAsync.toBaseIO (s.stream.sendAll #[bytes])
+  -- Most sends finish at once, and need no timer.
+  unless ← IO.hasFinished sending do
+    let sent ← Selectable.one #[
+      .case (taskSelector sending) (fun _ => pure true),
+      .case (← Selector.sleep (.ofNat timeout)) (fun _ => pure false)]
+    unless sent do
+      s.abort
+      throw (.userError s!"a WebSocket frame was not written within {timeout} ms")
+  Async.ofAsyncTask sending
 
 /--
 Writes a frame, unmasked as a server's are, after any frame another task is writing. With `ifOpen`,
 throws instead once the session is no longer open: checked under the lock, so that no data frame
 follows a close frame.
+
+A write that takes longer than `writeTimeout` aborts the session. It does so under the lock, so the
+writes waiting behind it fail at once. With `closing`, the frame starts the closing handshake:
+`closeTimeout` counts from here, and bounds this write too. Time spent waiting for the lock does not
+count against it, and is itself bounded by the other task's write.
 -/
-private def write (s : Session) (frame : Frame) (ifOpen : Bool := false) : Async Unit := do
+private def write (s : Session) (frame : Frame) (ifOpen closing : Bool := false) : Async Unit := do
   await (← s.writeLock.acquire)
   try
-    if ifOpen && (← s.machine.get).phase != .open then
+    if (← s.aborted.isCancelled) || (ifOpen && (← s.machine.get).phase != .open) then
       throw (.userError "the WebSocket session is closed")
-    s.stream.sendAll #[encode frame]
+    if closing then
+      s.deadline.set (some ((← IO.monoMsNow) + s.config.closeTimeout))
+    s.sendWithin (encode frame) <|
+      if closing then min s.config.writeTimeout s.config.closeTimeout else s.config.writeTimeout
   finally s.writeLock.release
 
 /-- Writes a frame, returning whether it was written. -/
-private def tryWrite (s : Session) (frame : Frame) : Async Bool := do
-  try s.write frame; return true
+private def tryWrite (s : Session) (frame : Frame) (closing : Bool := false) : Async Bool := do
+  try s.write frame (closing := closing); return true
   catch _ => return false
 
 /--
@@ -110,24 +162,16 @@ private def finish (s : Session) (linger : Bool) : Async Unit := do
 
 /-- Starts the closing handshake with `code`, if the session is open. -/
 private def startClose (s : Session) (code : UInt16) (reason : String) : Async Unit := do
-  let (m, frame) := (← s.machine.get).close code reason
-  s.machine.set m
-  if let some frame := frame then
-    s.deadline.set (some ((← IO.monoMsNow) + s.config.closeTimeout))
-    unless ← s.tryWrite frame do
-      s.machine.modify Machine.abort
-      s.finish false
-
-/-- Ends the session at once, because the stream ended or failed or the close timed out. -/
-private def abort (s : Session) : Async Unit := do
-  s.machine.modify Machine.abort
-  s.finish false
+  -- In one step, so as not to undo a sending task's `abort`.
+  if let some frame ← s.machine.modifyGet (fun m => (m.close code reason).swap) then
+    unless ← s.tryWrite frame (closing := true) do
+      s.abort
 
 /-- What reading the stream gave. -/
 private inductive Read where
   /-- Bytes from the client. -/
   | bytes (data : ByteArray)
-  /-- The client closed its side, or the stream failed. -/
+  /-- The client closed its side, the stream failed, or a sending task aborted the session. -/
   | ended
   /-- The connection was cancelled: the server is shutting down. -/
   | cancelled
@@ -142,13 +186,16 @@ private def read (s : Session) : ContextAsync Read := do
   let recv := Selectable.case (s.stream.recvSelector s.config.readSize) fun
     | some bytes => pure (Read.bytes bytes)
     | none => pure .ended
+  let aborted := Selectable.case s.aborted.selector fun _ => pure Read.ended
   try
     match ← s.deadline.get with
-    | none => Selectable.one #[recv, .case (← ContextAsync.doneSelector) (fun _ => pure .cancelled)]
+    | none =>
+      Selectable.one #[recv, aborted,
+        .case (← ContextAsync.doneSelector) (fun _ => pure .cancelled)]
     | some deadline =>
       let now ← IO.monoMsNow
       if now ≥ deadline then return .timedOut
-      Selectable.one #[recv,
+      Selectable.one #[recv, aborted,
         .case (← Selector.sleep (.ofNat (deadline - now))) (fun _ => pure .timedOut)]
   catch _ => return .ended
 
@@ -160,8 +207,10 @@ closes the session with `1001`. Once the session has ended, the stream is closed
 partial def receive (s : Session) : ContextAsync (Option Message) := do
   let m ← s.machine.get
   if m.phase == .closed then return none
+  -- Stepping may decode a large frame, so it does not hold the reference, which other tasks read.
   let (m, step) := m.step
-  s.machine.set m
+  -- Only a sending task's `abort` can have changed the machine meanwhile: do not undo it.
+  s.machine.modify fun now => if now.phase == .closed then now else m
   match step with
   | .message msg => return some msg
   | .send frame =>
@@ -184,7 +233,10 @@ partial def receive (s : Session) : ContextAsync (Option Message) := do
     | .cancelled => s.startClose CloseCode.goingAway ""; s.receive
     | .ended | .timedOut => s.abort; return none
 
-/-- Sends a message. Throws if the session is no longer open, or the write fails. -/
+/--
+Sends a message. Throws if the session is no longer open, or the write fails. A write that takes
+longer than `writeTimeout` fails and ends the session.
+-/
 def send (s : Session) (msg : Message) : Async Unit :=
   match msg with
   | .text text => s.write { opcode := .text, payload := text.toUTF8 } (ifOpen := true)

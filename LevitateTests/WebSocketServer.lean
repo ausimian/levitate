@@ -153,9 +153,10 @@ where
       loop
 
 /-- A handler that accepts upgrades with `onSession`, agreeing on `echo` if it is offered. -/
-def acceptingHandler (onSession : Session → ContextAsync Unit) : Server.StatelessHandler :=
+def acceptingHandler (onSession : Session → ContextAsync Unit) (session : SessionConfig := {}) :
+    Server.StatelessHandler :=
   Server.Handler.ofFns fun req =>
-    accept req onSession { selectProtocol := fun offered => offered.find? (· == "echo") }
+    accept req onSession { selectProtocol := fun offered => offered.find? (· == "echo"), session }
 
 /-- Invalid handshakes are refused with the right status and the connection closed, and the session
 function never runs. -/
@@ -257,6 +258,110 @@ def shutdownClosesSession : TestM Unit := do
   check "the session function finished before waitShutdown returned" finishedAtStop
   check "the server closes the connection after the closing handshake" eof
 
+/-- Sends messages until the session refuses one, counting those sent. -/
+partial def flood (session : Session) (payload : ByteArray) (sent : IO.Ref Nat) : Async Unit := do
+  session.sendBinary payload
+  sent.modify (· + 1)
+  flood session payload sent
+
+/-- Whether `count` stops growing, because a send is stuck, within `tries` checks 100 ms apart. -/
+def getsStuck (count : IO.Ref Nat) (last : Nat := 0) : (tries : Nat := 50) → Async Bool
+  | 0 => return false
+  | tries + 1 => do
+    Async.sleep 100
+    let now ← count.get
+    if now > 0 ∧ now == last then return true
+    getsStuck count now tries
+
+/-- Whether `cond` comes to hold within `tries` checks 10 ms apart. -/
+def eventually (cond : BaseIO Bool) : (tries : Nat := 100) → Async Bool
+  | 0 => cond
+  | tries + 1 => do
+    if ← cond then return true
+    Async.sleep 10
+    eventually cond tries
+
+/--
+A client that never reads fills the socket's buffers, so a send gets stuck holding the write lock.
+Once it has taken `writeTimeout` the session ends: the send throws, and so do the sends waiting
+behind it, and the receiving task gets `none`. With `shutdown`, the server shuts down while the send
+is stuck, and `waitShutdown` still returns.
+-/
+def stuckWrite (shutdown : Bool) : TestM Unit := do
+  let name := if shutdown then "with a shutdown" else "without a shutdown"
+  let sent ← IO.mkRef 0
+  let refused ← IO.mkRef 0
+  let opened : IO.Ref (Option Session) ← IO.mkRef none
+  let isOpen : BaseIO Bool := do
+    if let some session ← opened.get then session.isOpen else return false
+  let received : IO.Promise (Except IO.Error Bool) ← IO.Promise.new
+  let payload := ByteArray.mk (Array.replicate 65536 0)
+  let handler := acceptingHandler (session := { writeTimeout := 2000 }) fun session => do
+    opened.set (some session)
+    for _ in [0, 1] do
+      background do
+        try flood session payload sent
+        catch _ => refused.modify (· + 1)
+    let msg ← session.receive
+    received.resolve (.ok msg.isNone)
+  let r ← Async.block do
+    let server ← serveLoopback handler
+    let ws ← connect server
+    ws.send upgradeRequest
+    let stuck ← getsStuck sent
+    if shutdown then server.shutdown
+    -- Less than `closeTimeout`, so that only `writeTimeout` can end the session in time.
+    let ended ← within 4000 (Async.ofPromise (pure received))
+    server.shutdown
+    let stopped ← within 1000 server.waitShutdown
+    let bothRefused ← eventually (return (← refused.get) == 2)
+    ws.close
+    return (stuck, ended, stopped.isSome, bothRefused)
+  let (stuck, ended, stopped, bothRefused) := r
+  check s!"{name}, a send to a client that never reads gets stuck" stuck
+  checkEq s!"{name}, a stuck send ends the session for the receiving task" ended (some true)
+  check s!"{name}, the session is not open after a stuck send" !(← isOpen)
+  check s!"{name}, the stuck send and the one behind it throw" bothRefused
+  check s!"{name}, waitShutdown returns after a stuck send" stopped
+
+/-- A transport whose reads and writes never complete, even once it is closed. -/
+structure Stalled where
+  /-- Resolved once a write has started. -/
+  writing : IO.Promise (Except IO.Error Unit)
+  /-- Never resolved. -/
+  never : IO.Promise (Except IO.Error Unit)
+
+instance : Transport Stalled where
+  recv t _ := do Async.ofPromise (pure t.never); return none
+  recvSelector _ _ :=
+    { tryFn := return none, registerFn := fun _ => pure (), unregisterFn := pure () }
+  sendAll t _ := do
+    t.writing.resolve (.ok ())
+    Async.ofPromise (pure t.never)
+
+/-- A stuck send ends the session for the tasks waiting for it: a second send, and a receive or a
+close, even though closing the transport wakes nothing. -/
+def stuckWriteReleasesOthers : TestM Unit := do
+  for (name, wait) in [
+      ("receive", fun (s : Session) => (do return (← s.receive).isNone : ContextAsync Bool)),
+      ("close", fun s => do s.close; return true)] do
+    let refused ← IO.mkRef 0
+    let (ended, bothRefused) ← Async.block do
+      let transport : Stalled := { writing := ← IO.Promise.new, never := ← IO.Promise.new }
+      let stream ← UpgradedStream.ofTransport transport .empty
+      let session ← Session.new stream (head validFields) (config := { writeTimeout := 500 })
+      let send : Async Unit := do
+        try session.sendText "x" catch _ => refused.modify (· + 1)
+      background send
+      Async.ofPromise (pure transport.writing)
+      -- The first send holds the write lock, and never completes.
+      background send
+      -- Less than `closeTimeout`, so that only `writeTimeout` can end the session in time.
+      let ended ← within 4000 (wait session).run
+      return (ended, ← eventually (return (← refused.get) == 2))
+    checkEq s!"a stuck send ends a {name} on the same session" ended (some true)
+    check s!"with a {name}, the stuck send and the one behind it throw" bothRefused
+
 /-- Run every WebSocket server test. -/
 def all : TestM Unit := do
   guarded "handshake" handshake
@@ -265,5 +370,8 @@ def all : TestM Unit := do
   guarded "protocolErrorOverMock" protocolErrorOverMock
   guarded "sessionEnds" sessionEnds
   guarded "shutdownClosesSession" shutdownClosesSession
+  guarded "stuckWriteReleasesOthers" stuckWriteReleasesOthers
+  guarded "stuckWrite" (stuckWrite (shutdown := false))
+  guarded "stuckWrite, shutdown" (stuckWrite (shutdown := true))
 
 end LevitateTests.WebSocketServer
