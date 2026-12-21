@@ -8,6 +8,7 @@ import LevitateTests.Lockdown
 import LevitateTests.Cli
 import LevitateTests.Device
 import LevitateTests.Http
+import LevitateTests.WebSocket
 
 /-- Run the test suite; exit non-zero if any check fails. -/
 public def main (_args : List String) : IO UInt32 := do
@@ -18,7 +19,8 @@ public def main (_args : List String) : IO UInt32 := do
     LevitateTests.Lockdown.all
     LevitateTests.Cli.all
     LevitateTests.Device.all
-    LevitateTests.Http.all).run {}
+    LevitateTests.Http.all
+    LevitateTests.WebSocket.all).run {}
   Domino.shutdown
   IO.println s!"levitate tests: {counts.passed} passed, {counts.failed.size} failed"
   return if counts.failed.isEmpty then 0 else 1
