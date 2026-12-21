@@ -1,6 +1,10 @@
 module
 
 public import Updraft.WebSocket.Frame
+public import Updraft.WebSocket.Base64
+public import Updraft.WebSocket.Sha1
+public import Updraft.WebSocket.Accept
+public import Updraft.WebSocket.Machine
 
 /-!
 # WebSocket
