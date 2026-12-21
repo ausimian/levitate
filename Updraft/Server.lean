@@ -129,22 +129,32 @@ def shutdownAndWait (s : Server) : Async Unit := do
   s.context.cancel .shutdown
   s.waitShutdown
 
+-- FORK: `frameCancellation`'s increment and decrement, split out so that the accept loop can
+-- count a connection before its task exists.
+private def enterFrame (s : Server) : BaseIO Unit :=
+  s.activeConnections.atomically (modify (· + 1))
+
+private def leaveFrame (s : Server) (releaseConnectionPermit : Bool) : BaseIO Unit := do
+  if releaseConnectionPermit then
+    if let some limit := s.connectionLimit then
+      limit.release
+
+  s.activeConnections.atomically do
+    modify (· - 1)
+
+    if (← get) = 0 ∧ (← s.context.isCancelled) then
+      s.shutdownDone.cancel .shutdown
+
+/-- FORK: with `counted`, the caller has already called `enterFrame`. -/
 @[inline]
 private def frameCancellation (s : Server) (releaseConnectionPermit : Bool := false)
-    (action : ContextAsync α) : ContextAsync α := do
-  s.activeConnections.atomically (modify (· + 1))
+    (counted : Bool := false) (action : ContextAsync α) : ContextAsync α := do
+  if !counted then
+    enterFrame s
   try
     action
   finally
-    if releaseConnectionPermit then
-      if let some limit := s.connectionLimit then
-        limit.release
-
-    s.activeConnections.atomically do
-      modify (· - 1)
-
-      if (← get) = 0 ∧ (← s.context.isCancelled) then
-        s.shutdownDone.cancel .shutdown
+    leaveFrame s releaseConnectionPermit
 
 /--
 Start a new HTTP/1.1 server on the given socket address. This function uses `Async` to handle tasks
@@ -181,15 +191,25 @@ def serve {σ : Type} [Handler σ]
 
         match result with
         | some client =>
-          let extensions ← do
-            match (← EIO.toBaseIO client.getPeerName) with
-            | .ok addr => pure <| Extensions.empty.insert (Std.Http.Server.RemoteAddr.mk addr)
-            | .error _ => pure Extensions.empty
+          -- FORK: count the connection before its task exists. Counted only once the task
+          -- starts, the loop could end the server between accepting it and the task starting,
+          -- and `waitShutdown` would return while the connection is still served.
+          enterFrame httpServer
+          try
+            let extensions ← do
+              match (← EIO.toBaseIO client.getPeerName) with
+              | .ok addr => pure <| Extensions.empty.insert (Std.Http.Server.RemoteAddr.mk addr)
+              | .error _ => pure Extensions.empty
 
-          ContextAsync.background
-            (frameCancellation httpServer (releaseConnectionPermit := permitAcquired)
-              (action := do
-                serveConnection client handler config extensions))
+            ContextAsync.background
+              (frameCancellation httpServer (releaseConnectionPermit := permitAcquired)
+                (counted := true) (action := do
+                  serveConnection client handler config extensions))
+          catch e =>
+            -- FORK: no task will serve the connection, so release what it holds.
+            discard <| EIO.toBaseIO client.close
+            leaveFrame httpServer permitAcquired
+            throw e
         | none =>
           if permitAcquired then
             if let some limit := httpServer.connectionLimit then
