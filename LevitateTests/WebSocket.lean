@@ -4,9 +4,11 @@ public import Updraft.WebSocket
 public import LevitateTests.Harness
 
 /-!
-# WebSocket frame tests
+# WebSocket protocol tests
 
-The examples of RFC 6455 §5.7, truncated input, the framing errors, and round trips.
+Frames: the examples of RFC 6455 §5.7, truncated input, the framing errors, and round trips. SHA-1
+and base64 against their standard vectors, and the handshake's accept value. The session machine:
+reassembly, control frames, and the closing handshake.
 -/
 
 public section
@@ -128,11 +130,173 @@ def closes : TestM Unit := do
   checkEq "masking twice gives back the payload" (applyMask rfcKey (applyMask rfcKey hello)).data
     hello.data
 
+/-- The lowercase hex digits of `bytes`. -/
+def hex (bytes : ByteArray) : String :=
+  String.join <| bytes.toList.map fun b =>
+    let digits := Nat.toDigits 16 b.toNat
+    String.ofList (if digits.length < 2 then '0' :: digits else digits)
+
+/-- SHA-1 against the vectors of FIPS 180-2 Appendix A and RFC 3174 §7.3. -/
+def sha1 : TestM Unit := do
+  let vectors := [
+    ("abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+    ("", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+    ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+      "84983e441c3bd26ebaae4aa1f95129e5e54670f1"),
+    (String.join (List.replicate 10 "0123456701234567012345670123456701234567012345670123456701234567"),
+      "dea356a2cddd90c7a7ecedc5ebb563934f460452")]
+  for (message, digest) in vectors do
+    checkEq s!"SHA-1 of a {message.length}-byte message" (hex (Sha1.hash message.toUTF8)) digest
+  checkEq "SHA-1 of a million a's" (hex (Sha1.hash (ByteArray.mk (Array.replicate 1000000 97))))
+    "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+  -- Messages whose padding ends a block exactly, or needs a block of its own.
+  for size in [55, 56, 63, 64, 65] do
+    checkEq s!"SHA-1 pads a {size}-byte message to whole blocks"
+      ((Sha1.pad (ByteArray.mk (Array.replicate size 0))).size % 64) 0
+
+/-- Base64 against the vectors of RFC 4648 §10, and the encodings strict decoding refuses. -/
+def base64 : TestM Unit := do
+  let vectors := [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="),
+    ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+  for (plain, encoded) in vectors do
+    checkEq s!"base64 encodes {plain.quote}" (Base64.encode plain.toUTF8) encoded
+    checkEq s!"base64 decodes {encoded.quote}" ((Base64.decode? encoded).map (·.data))
+      (some plain.toUTF8.data)
+  let all := ByteArray.mk ((List.range 256).map (·.toUInt8)).toArray
+  checkEq "base64 round-trips every byte value" ((Base64.decode? (Base64.encode all)).map (·.data))
+    (some all.data)
+  for bad in ["Zg", "Zg=", "Zh==", "Zm9=", "Zg==Zg==", "Z===", "====", "Zm9v!", "Zm 9v", "Zm9v\n"] do
+    check s!"base64 refuses {bad.quote}" (Base64.decode? bad).isNone
+
+/-- The handshake's key and accept values: the RFC 6455 §1.3 example. -/
+def accept : TestM Unit := do
+  checkEq "the accept value of the RFC's key" (acceptKey "dGhlIHNhbXBsZSBub25jZQ==")
+    "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+  check "the RFC's key is valid" (isValidKey "dGhlIHNhbXBsZSBub25jZQ==")
+  check "a key of 15 bytes is invalid" !(isValidKey (Base64.encode (ByteArray.mk (Array.replicate 15 1))))
+  check "a key of 17 bytes is invalid" !(isValidKey (Base64.encode (ByteArray.mk (Array.replicate 17 1))))
+  check "a key that is not base64 is invalid" !(isValidKey "not a key at all!!!!!!==")
+
+/-- A client's frame, masked. -/
+def clientFrame (frame : Frame) : ByteArray := encode frame (some rfcKey)
+
+/-- What a step says, as something comparable. -/
+def stepName : Machine.Step → String
+  | .more => "more"
+  | .message (.text t) => s!"text {t}"
+  | .message (.binary b) => s!"binary {b.data}"
+  | .send f => s!"send {repr f.opcode} {f.payload.data}"
+  | .skip => "skip"
+  | .closed code reason reply =>
+    s!"closed {code} {reason.quote} {reply.map fun f => (repr f.opcode, f.payload.data)}"
+  | .failed code _ reply => s!"failed {code} {reply.map fun f => (repr f.opcode, f.payload.data)}"
+
+/-- Feeds `bytes` to the machine, then steps until it asks for more, naming every step. -/
+partial def run (m : Machine) (bytes : ByteArray) : Machine × Array String :=
+  go (m.feed bytes) #[]
+where
+  go (m : Machine) (acc : Array String) : Machine × Array String :=
+    match m.step with
+    | (m', .more) => (m', acc)
+    | (m', .skip) => go m' acc
+    | (m', step) => go m' (acc.push (stepName step))
+
+/-- The steps for some client frames sent to a new machine. -/
+def steps (frames : List Frame) (config : Machine.Config := {}) : Array String :=
+  (run (Machine.new config) (frames.foldl (fun acc f => acc ++ clientFrame f) .empty)).2
+
+/-- What a failure with `code` looks like. -/
+def failedWith (code : UInt16) (reason : String) : String :=
+  stepName (.failed code reason (some (closeFrame code reason)))
+
+/-- Reassembly, control frames and the errors that close the session. -/
+def machine : TestM Unit := do
+  checkEq "a text message arrives" (steps [{ opcode := .text, payload := hello }]) #["text Hello"]
+  checkEq "a binary message arrives" (steps [{ opcode := .binary, payload := bytes [1, 2] }])
+    #["binary #[1, 2]"]
+  checkEq "fragments are reassembled, with a ping answered between them"
+    (steps [{ fin := false, opcode := .text, payload := "Hel".toUTF8 },
+      { opcode := .ping, payload := "p".toUTF8 },
+      { fin := false, opcode := .continuation, payload := "l".toUTF8 },
+      { opcode := .pong },
+      { opcode := .continuation, payload := "o".toUTF8 }])
+    #["send Updraft.WebSocket.Opcode.pong #[112]", "text Hello"]
+  let e := "é".toUTF8
+  checkEq "a character split across fragments is UTF-8"
+    (steps [{ fin := false, opcode := .text, payload := e.extract 0 1 },
+      { opcode := .continuation, payload := e.extract 1 2 }]) #["text é"]
+  let wire := clientFrame { opcode := .text, payload := hello } ++ clientFrame { opcode := .ping }
+  let byteAtATime := (List.range wire.size).foldl (fun (m, acc) i =>
+      let (m, more) := run m (wire.extract i (i + 1))
+      (m, acc ++ more)) (Machine.new, #[])
+  checkEq "frames fed a byte at a time arrive whole" byteAtATime.2
+    #["text Hello", "send Updraft.WebSocket.Opcode.pong #[]"]
+  let reason := "a text message that is not UTF-8"
+  checkEq "text that is not UTF-8 closes with 1007"
+    (steps [{ opcode := .text, payload := bytes [0xC3, 0x28] }]) #[failedWith 1007 reason]
+  checkEq "a continuation with no message closes with 1002"
+    (steps [{ opcode := .continuation, payload := hello }])
+    #[failedWith 1002 "a continuation frame with no message"]
+  checkEq "a new message before the last one ended closes with 1002"
+    (steps [{ fin := false, opcode := .text, payload := hello }, { opcode := .text, payload := hello }])
+    #[failedWith 1002 "a new message before the last one ended"]
+  checkEq "fragments over the size limit close with 1009"
+    (steps (config := { maxMessage := 8 }) [{ fin := false, opcode := .binary, payload := hello },
+      { opcode := .continuation, payload := hello }])
+    #[failedWith 1009 "the message is too large"]
+  checkEq "a frame over the size limit closes with 1009"
+    (steps (config := { maxMessage := 4 }) [{ opcode := .binary, payload := hello }])
+    #[failedWith 1009 "the payload has 5 bytes, more than allowed"]
+  checkEq "an unmasked frame closes with 1002"
+    (run Machine.new (encode { opcode := .text, payload := hello })).2
+    #[failedWith 1002 "a client frame is not masked"]
+  checkEq "an RSV bit closes with 1002" (steps [{ rsv := 4, opcode := .text, payload := hello }])
+    #[failedWith 1002 "reserved bits 4 set"]
+  checkEq "nothing is read after a failure"
+    (steps [{ opcode := .continuation }, { opcode := .text, payload := hello }])
+    #[failedWith 1002 "a continuation frame with no message"]
+
+/-- The closing handshake, and the close codes a peer may send. -/
+def closing : TestM Unit := do
+  checkEq "a close is echoed with its code"
+    (steps [{ opcode := .close, payload := closePayload 1000 "done" }, { opcode := .text, payload := hello }])
+    #[stepName (.closed (some 1000) "done" (some (closeFrame 1000)))]
+  checkEq "an empty close is answered with an empty one" (steps [{ opcode := .close }])
+    #[stepName (.closed none "" (some { opcode := .close }))]
+  for code in [1000, 1001, 1002, 1003, 1007, 1011, 1014, 3000, 4999] do
+    check s!"a peer may send the close code {code}" (isReceivableCloseCode code &&
+      (steps [{ opcode := .close, payload := closePayload code }]).all (·.startsWith "closed"))
+  for code in [0, 999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000] do
+    check s!"the close code {code} closes with 1002" (!isReceivableCloseCode code &&
+      (steps [{ opcode := .close, payload := closePayload code }]).all (·.startsWith "failed 1002"))
+  checkEq "a close payload of one byte closes with 1002"
+    (steps [{ opcode := .close, payload := bytes [3] }]) #[failedWith 1002 "a close payload of one byte"]
+  checkEq "a close reason that is not UTF-8 closes with 1007"
+    (steps [{ opcode := .close, payload := closePayload 1000 ++ bytes [0xFF] }])
+    #[failedWith 1007 "a close reason that is not UTF-8"]
+  -- The server closes first: messages and pings are dropped until the peer's close arrives, which
+  -- is not answered.
+  let (m, frame) := Machine.new.close 1001 "away"
+  checkEq "closing sends a close frame" (frame.map (·.payload.data)) (some (closePayload 1001 "away").data)
+  checkEq "closing again sends nothing" ((m.close 1000).2.map (·.opcode)) none
+  checkEq "after the server's close, only the peer's close is reported"
+    (run m (clientFrame { opcode := .text, payload := hello } ++ clientFrame { opcode := .ping } ++
+      clientFrame { opcode := .close, payload := closePayload 1001 })).2
+    #[stepName (.closed (some 1001) "" none)]
+  checkEq "a protocol error after the server's close sends no second close frame"
+    (run m (encode { opcode := .text, payload := hello })).2
+    #[stepName (.failed 1002 "a client frame is not masked" none)]
+
 /-- Run every WebSocket test. -/
 def all : TestM Unit := do
   rfcExamples
   truncated
   errors
   closes
+  sha1
+  base64
+  accept
+  machine
+  closing
 
 end LevitateTests.WebSocket
