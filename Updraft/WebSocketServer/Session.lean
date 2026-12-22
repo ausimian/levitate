@@ -38,7 +38,10 @@ structure SessionConfig where
   one sent to a slow client must be written within this time.
   -/
   writeTimeout : Nat := 30000
-  /-- How many bytes to read from the stream at a time. -/
+  /--
+  How many bytes to read from the stream at a time. A session waiting for the client holds a buffer of
+  this size.
+  -/
   readSize : UInt64 := 65536
 deriving Inhabited
 
@@ -55,6 +58,15 @@ structure Session where
   private deadline : IO.Ref (Option Nat)
   /-- Cancelled once the session is aborted: nothing more is written, and a waiting read ends. -/
   private aborted : CancellationToken
+  /-- A read of the stream whose result nothing has taken yet. The receiving task owns it. -/
+  private pending : IO.Ref (Option (AsyncTask (Option ByteArray)))
+  /-- Resolved to wake the receiving task, while it waits in `readOpen`. -/
+  private wake : IO.Ref (Option (IO.Promise Unit))
+  /--
+  The context `receive` was first called in, and a fork of it. Cancelling the context cancels the
+  fork, which calls `wakeReader`.
+  -/
+  private watched : IO.Ref (Option (CancellationContext × CancellationContext))
   /-- How the session behaves. -/
   private config : SessionConfig
   /-- The head of the request that opened the session. -/
@@ -72,8 +84,19 @@ def new (stream : UpgradedStream) (request : Request.Head) (protocol : Option St
     machine := ← IO.mkRef (Machine.new config.machine)
     writeLock := ← Semaphore.new 1
     deadline := ← IO.mkRef none
+    pending := ← IO.mkRef none
+    wake := ← IO.mkRef none
+    watched := ← IO.mkRef none
     aborted := ← CancellationToken.new
   }
+
+/-- Wakes the receiving task if it waits in `readOpen`. -/
+private def wakeReader (s : Session) : BaseIO Unit := do
+  if let some promise ← s.wake.swap none then promise.resolve ()
+
+/-- Stops watching the context, once the session has ended: its fork is cancelled, which frees it. -/
+private def unwatch (s : Session) : BaseIO Unit := do
+  if let some (_, fork) ← s.watched.get then fork.cancel .cancel
 
 /--
 Ends the session at once, because the stream ended or failed, or a write or the close timed out. Any
@@ -82,10 +105,12 @@ task may call it: a read the receiving task is waiting for ends.
 private def abort (s : Session) : Async Unit := do
   s.machine.modify Machine.abort
   s.aborted.cancel
+  s.wakeReader
+  s.unwatch
   s.stream.close
 
 /-- A selector that fires once `task` finishes. -/
-private def taskSelector (task : AsyncTask Unit) : Selector Unit where
+private def taskSelector (task : AsyncTask α) : Selector Unit where
   tryFn := do
     if ← IO.hasFinished task then return some () else return none
   registerFn waiter :=
@@ -136,6 +161,22 @@ private def tryWrite (s : Session) (frame : Frame) (closing : Bool := false) : A
   catch _ => return false
 
 /--
+The read under way, starting one if there is none. If something else ends the wait for it, it stays
+under way, and the next wait takes its bytes: cancelling it could lose them.
+-/
+private def startRecv (s : Session) : Async (AsyncTask (Option ByteArray)) := do
+  if let some task ← s.pending.get then return task
+  let task : AsyncTask (Option ByteArray) ← EAsync.toBaseIO (s.stream.recv s.config.readSize)
+  s.pending.set (some task)
+  return task
+
+/-- Takes the result of the read under way. -/
+private def takeRecv (s : Session) : Async (Option ByteArray) := do
+  let task ← s.startRecv
+  s.pending.set none
+  Async.ofAsyncTask task
+
+/--
 Reads and drops what the client sends until it closes its side, or `closeTimeout` passes, so that
 closing the stream does not reset the connection before the client reads what was written.
 -/
@@ -144,7 +185,7 @@ private partial def drain (s : Session) (deadline : Nat) : Async Unit := do
   if now ≥ deadline then return
   let more ← try
       Selectable.one #[
-        .case (s.stream.recvSelector s.config.readSize) (fun bytes => pure bytes.isSome),
+        .case (taskSelector (← s.startRecv)) (fun _ => return (← s.takeRecv).isSome),
         .case (← Selector.sleep (.ofNat (deadline - now))) (fun _ => pure false)]
     catch _ => pure false
   if more then s.drain deadline
@@ -158,6 +199,7 @@ private def finish (s : Session) (linger : Bool) : Async Unit := do
   if linger then
     if ← (try s.stream.shutdown catch _ => pure false) then
       s.drain ((← IO.monoMsNow) + s.config.closeTimeout)
+  s.unwatch
   s.stream.close
 
 /-- Starts the closing handshake with `code`, if the session is open. -/
@@ -166,6 +208,29 @@ private def startClose (s : Session) (code : UInt16) (reason : String) : Async U
   if let some frame ← s.machine.modifyGet (fun m => (m.close code reason).swap) then
     unless ← s.tryWrite frame (closing := true) do
       s.abort
+
+/-- Implements `isSame`. -/
+private unsafe def isSameUnsafe (a b : CancellationContext) : BaseIO Bool := return ptrEq a b
+
+/--
+Whether two contexts are the same object: never `true` of different contexts, but it may be `false`
+of equal ones. Their `id`s do not tell, being unique only among forks of one root.
+-/
+@[implemented_by isSameUnsafe]
+private opaque isSame (a b : CancellationContext) : BaseIO Bool
+
+/--
+Watches `ctx` until the session ends, if no context is watched yet. Returns its fork, or `none` if
+the context watched is another.
+-/
+private def watch (s : Session) (ctx : CancellationContext) : Async (Option CancellationContext) := do
+  match ← s.watched.get with
+  | some (watched, fork) => return if ← isSame watched ctx then some fork else none
+  | none =>
+    let fork ← ctx.fork
+    s.watched.set (some (ctx, fork))
+    BaseIO.chainTask (sync := true) (← fork.done) fun _ => s.wakeReader
+    return some fork
 
 /-- What reading the stream gave. -/
 private inductive Read where
@@ -178,25 +243,56 @@ private inductive Read where
   /-- The peer's close frame did not arrive in time. -/
   | timedOut
 
+/-- The result of the read under way. -/
+private def takeRead (s : Session) : Async Read := do
+  match ← s.takeRecv with
+  | some bytes => return .bytes bytes
+  | none => return .ended
+
+/-- Reads the stream, until the session is aborted or `other` fires, which gives `result`. -/
+private def readOr (s : Session) (other : Selector Unit) (result : Read) : Async Read := do
+  Selectable.one #[
+    .case (taskSelector (← s.startRecv)) (fun _ => s.takeRead),
+    .case s.aborted.selector (fun _ => pure .ended),
+    .case other (fun _ => pure result)]
+
+/--
+Reads the stream while the session is open, until it is aborted or the context `fork` is a fork of
+is cancelled. It does the work of a `Selectable.one` over the three, which costs several tasks and
+promises for each: here the read and `wakeReader` resolve one promise.
+-/
+private def readOpen (s : Session) (fork : CancellationContext) : Async Read := do
+  let recv ← s.startRecv
+  let woken ← IO.Promise.new
+  s.wake.set (some woken)
+  -- Checked once `wake` is set, so that a cancellation either finds it there or is seen here. The
+  -- fork is checked, not its parent, which is marked cancelled only after its forks.
+  if (← s.aborted.isCancelled) || (← fork.isCancelled) then
+    s.wakeReader
+  else
+    BaseIO.chainTask (sync := true) recv fun _ => woken.resolve ()
+  Async.ofAsyncTask <| woken.result?.map (sync := true) fun _ => .ok ()
+  -- Cancellation comes first, so that a client that keeps sending cannot hold up a shutdown.
+  if ← s.aborted.isCancelled then return .ended
+  if ← fork.isCancelled then return .cancelled
+  s.takeRead
+
 /--
 Reads the stream. While the session is open it also watches the connection's cancellation; once the
 server has sent its close frame, it waits for the peer's only until the deadline.
 -/
 private def read (s : Session) : ContextAsync Read := do
-  let recv := Selectable.case (s.stream.recvSelector s.config.readSize) fun
-    | some bytes => pure (Read.bytes bytes)
-    | none => pure .ended
-  let aborted := Selectable.case s.aborted.selector fun _ => pure Read.ended
   try
     match ← s.deadline.get with
     | none =>
-      Selectable.one #[recv, aborted,
-        .case (← ContextAsync.doneSelector) (fun _ => pure .cancelled)]
+      if let some fork ← s.watch (← ContextAsync.getContext) then
+        s.readOpen fork
+      else
+        s.readOr (← ContextAsync.doneSelector) .cancelled
     | some deadline =>
       let now ← IO.monoMsNow
       if now ≥ deadline then return .timedOut
-      Selectable.one #[recv, aborted,
-        .case (← Selector.sleep (.ofNat (deadline - now))) (fun _ => pure .timedOut)]
+      s.readOr (← Selector.sleep (.ofNat (deadline - now))) .timedOut
   catch _ => return .ended
 
 /--

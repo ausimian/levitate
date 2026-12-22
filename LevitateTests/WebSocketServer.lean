@@ -258,6 +258,35 @@ def shutdownClosesSession : TestM Unit := do
   check "the session function finished before waitShutdown returned" finishedAtStop
   check "the server closes the connection after the closing handshake" eof
 
+/--
+Cancelling the context `receive` is called in closes the session with `1001`, whether that is the
+context it was first called in or, with `other`, another. The client's close frame then arrives by
+the read that the cancellation interrupted: were its bytes lost, the session would wait for them
+until `closeTimeout`, longer than `onMock` allows.
+-/
+def cancelledContext (other : Bool) : TestM Unit := do
+  let name := if other then "another context" else "the first context"
+  let received : IO.Ref (Array Bool) ← IO.mkRef #[]
+  let receive (session : Session) : ContextAsync Unit := do
+    let msg ← session.receive
+    received.modify (·.push msg.isSome)
+  let handler := acceptingHandler (session := { closeTimeout := 10000 }) fun session => do
+    let ctx ← (← ContextAsync.getContext).fork
+    if other then receive session else receive session ctx
+    background do
+      Async.sleep 100
+      ctx.cancel .cancel
+    receive session ctx
+  let r ← onMock handler fun c => do
+    c.send (upgradeRequest ++ clientFrame { opcode := .text, payload := hello })
+    let out ← mockFrames c 1
+    c.send (clientFrame { opcode := .close, payload := closePayload 1001 })
+    return out ++ (← readAll c)
+  checkEq s!"cancelling {name} closes the session with 1001"
+    (summary (serverFrames (r.getD .empty))) #[(.close, some 1001)]
+  checkEq s!"cancelling {name} ends the session for the receiving task" (← received.get)
+    #[true, false]
+
 /-- Sends messages until the session refuses one, counting those sent. -/
 partial def flood (session : Session) (payload : ByteArray) (sent : IO.Ref Nat) : Async Unit := do
   session.sendBinary payload
@@ -370,6 +399,8 @@ def all : TestM Unit := do
   guarded "protocolErrorOverMock" protocolErrorOverMock
   guarded "sessionEnds" sessionEnds
   guarded "shutdownClosesSession" shutdownClosesSession
+  guarded "cancelledContext, first" (cancelledContext (other := false))
+  guarded "cancelledContext, other" (cancelledContext (other := true))
   guarded "stuckWriteReleasesOthers" stuckWriteReleasesOthers
   guarded "stuckWrite" (stuckWrite (shutdown := false))
   guarded "stuckWrite, shutdown" (stuckWrite (shutdown := true))
