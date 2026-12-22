@@ -160,6 +160,9 @@ python3 -m venv .venv && .venv/bin/pip install 'websockets==15.0.1'
 fuzzing client against it in Docker, covering framing, fragmentation, UTF-8 and close codes. CI runs
 both.
 
+`Bench/websocket` measures the echo server's throughput, latency, CPU time and memory for a range of
+client counts: see [its README](Bench/websocket/README.md).
+
 ## Requirements
 
 - Lean `v4.37.1`.
