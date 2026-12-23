@@ -119,12 +119,17 @@ def conforms (kind : String) (pair : Async (Socket × Socket)) : TestM Unit := d
   | .ok outcomes =>
     for (name, ok, detail) in outcomes do
       check s!"{kind}: {name}" ok detail
-  let (r, broken) ← (Async.block do
+  -- The fake lockdown ends only when it sees the client's close, so this run has a deadline too.
+  let ran ← (Async.block do
     let (a, b) ← pair
-    lockdown a b : IO _)
-  checkEq s!"{kind}: the lockdown client runs over it" (r.toOption)
-    (some ("com.apple.mobile.lockdown", some "18.2", some "18.2"))
-  checkEq s!"{kind}: no socket rule was broken" broken #[]
+    (withDeadline 10000 "the lockdown run" (do a.close; b.close) (transport (lockdown a b))).run
+      : IO _)
+  match ran with
+  | .error e => check s!"{kind}: the lockdown run finishes" false (toString e)
+  | .ok (r, broken) =>
+    checkEq s!"{kind}: the lockdown client runs over it" (r.toOption)
+      (some ("com.apple.mobile.lockdown", some "18.2", some "18.2"))
+    checkEq s!"{kind}: no socket rule was broken" broken #[]
 
 /-- A connected pair of Unix domain sockets from domino. -/
 private def dominoPair : Async (Socket × Socket) := do
