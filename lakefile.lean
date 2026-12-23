@@ -9,7 +9,8 @@ require plister from git "https://github.com/ausimian/plister.git" @ "3275a3ec10
 require domino from git "https://github.com/ausimian/domino.git" @ "cb228a4c0e562a6891db3491434bf3041a62bcff"
 require culvert from git "https://github.com/ausimian/culvert.git" @ "83a7873f7a4d4707c6bd79b78e4eaeb936e5ec33"
 
-/-- Pure protocol codecs: usbmux and lockdown framing and messages. No IO; home of the proofs. -/
+/-- Pure protocol codecs: framing and messages for usbmux, lockdown, CDTunnel, HTTP/2, XPC and RSD.
+No IO; home of the proofs. -/
 @[default_target]
 lean_lib LevitateWire where
   roots := #[`Levitate.Wire]
