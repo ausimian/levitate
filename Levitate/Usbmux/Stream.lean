@@ -6,8 +6,8 @@ public import Levitate.Usbmux.Monad
 /-!
 # Framed byte streams
 
-A `Stream` is a socket with a read buffer. Frames are read with the proved `Framing.readFrame`, and bytes received after a
-frame stay in the buffer for the next read.
+A `Stream` is a socket with a read buffer. Frames are read with the proved `Framing.readFrame`,
+and bytes received after a frame stay in the buffer for the next read.
 -/
 
 public section

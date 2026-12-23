@@ -65,7 +65,7 @@ abbrev LockdownResponder := Lockdown.Responder
 `Connect`, lockdown answered by `lockdown`. -/
 partial def serveDevice (lockdown : LockdownResponder) (client : Domino.Socket.Client) :
     Async Unit := do
-  let stream ← Stream.ofSocket (Socket.of client)
+  let stream ← Stream.ofSocket (Socket.ofDomino client)
   let rec loop : LevitateM Unit := do
     let (h, payload) ← stream.readFrame Wire.Usbmux.framing
     let p ← liftExcept (Wire.Usbmux.decodeReply h payload)

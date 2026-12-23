@@ -3,6 +3,7 @@ module
 import LevitateTests.Harness
 import LevitateTests.Wire
 import LevitateTests.Usbmux
+import LevitateTests.Socket
 import LevitateTests.Listener
 import LevitateTests.Lockdown
 import LevitateTests.Cli
@@ -16,6 +17,7 @@ public def main (_args : List String) : IO UInt32 := do
   let ((), counts) ← (do
     LevitateTests.Wire.all
     LevitateTests.Usbmux.all
+    LevitateTests.Socket.all
     LevitateTests.Listener.all
     LevitateTests.Lockdown.all
     LevitateTests.Cli.all

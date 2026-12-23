@@ -16,9 +16,13 @@ TLS can run over any socket and the TLS session is a socket again. Layers nest: 
 device can run over TLS, over a TCP connection, over a tunnel that is itself TLS over a usbmuxd
 connection.
 
-A socket is a record of the four operations rather than a type class, so that what carries it
-does not appear in the types of the clients built on it: a lockdown client keeps the same type
-when its connection switches to TLS.
+A socket is a record of its operations rather than a type class, so that what carries it does
+not appear in the types of the clients built on it: a lockdown client keeps the same type when
+its connection switches to TLS (ADR 0006).
+
+A socket has the operations of `Std.Http.Transport` too, but is not made an instance of it: that
+class's `shutdown` must end the write side at once, and only what made the socket knows whether
+its `shutdown` does, since a TLS socket's waits for the peer's close_notify.
 -/
 
 public section
@@ -42,10 +46,15 @@ instance {α : Type} : Culvert.Transport (Culvert.Stream α) where
   close := Culvert.Stream.close
 
 /-- A reliable, ordered byte stream, whatever carries it. It supports one read and one write in
-flight, as `Culvert.Transport` does. -/
+flight, as `Culvert.Transport` does: a `recv?` and a selection on `recvSelector` are both reads,
+so they must not be outstanding together. -/
 structure Socket where
-  /-- Receive up to the given number of bytes, or `none` at the end of the stream. -/
+  /-- Receive up to the given number of bytes, or `none` at the end of the stream. A chunk is
+  never empty. -/
   recv? : UInt64 → Async (Option ByteArray)
+  /-- Select on received bytes, to wait on the socket and something else at once. It gives what
+  `recv?` would. A selection that loses consumes nothing: the bytes stay for the next read. -/
+  recvSelector : UInt64 → Selector (Option ByteArray)
   /-- Send buffers in order, returning once the socket has accepted them. -/
   sendAll : Array ByteArray → Async Unit
   /-- Shut down the write side, leaving reads open. For TLS this also sends close_notify and
@@ -56,12 +65,27 @@ structure Socket where
 
 namespace Socket
 
-/-- A socket over any transport culvert can use. -/
-def of {α : Type} [Culvert.Transport α] (t : α) : Socket where
+/-- A socket over any transport culvert can use. `Culvert.Transport` has no selector, so the
+transport's own is given beside it. -/
+def of {α : Type} [Culvert.Transport α] (t : α)
+    (recvSelector : UInt64 → Selector (Option ByteArray)) : Socket where
   recv? := Culvert.Transport.recv? t
+  recvSelector := recvSelector
   sendAll := Culvert.Transport.sendAll t
   shutdown := Culvert.Transport.shutdown t
   close := Culvert.Transport.close t
+
+/-- A socket over a Unix domain socket from domino. -/
+def ofDomino (c : Domino.Socket.Client) : Socket :=
+  .of c c.recvSelector
+
+/-- A socket over a TCP connection from Lean's standard library. -/
+def ofTcp (c : TCP.Socket.Client) : Socket :=
+  .of c c.recvSelector
+
+/-- A socket over a TLS session, whatever carries the session. -/
+def ofTls {α : Type} (s : Culvert.Stream α) : Socket :=
+  .of s s.recvSelector
 
 /-- Send one buffer. -/
 def send (s : Socket) (bytes : ByteArray) : Async Unit :=
@@ -79,7 +103,7 @@ instance : Culvert.Transport Socket where
 owns `s`: closing it closes `s`, and a failed handshake closes `s` too. -/
 def upgrade (s : Socket) (config : Culvert.ClientConfig)
     (initialCiphertext : ByteArray := .empty) : Async Socket :=
-  Socket.of <$> Culvert.Stream.upgrade s config (initialCiphertext := initialCiphertext)
+  Socket.ofTls <$> Culvert.Stream.upgrade s config (initialCiphertext := initialCiphertext)
 
 end Socket
 

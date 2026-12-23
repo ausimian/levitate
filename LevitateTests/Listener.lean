@@ -24,7 +24,7 @@ first scripted message, then send each message `script` gives, and close the con
 script is closed. -/
 partial def serveListen (reply : Plist) (script : CloseableChannel Plist)
     (client : Domino.Socket.Client) : Async Unit := do
-  let stream ← Stream.ofSocket (Socket.of client)
+  let stream ← Stream.ofSocket (Socket.ofDomino client)
   let serve : LevitateM Unit := do
     let (h, payload) ← stream.readFrame framing
     discard (liftExcept (decodeReply h payload))
