@@ -59,7 +59,7 @@ def flagPadded : UInt8 := 0x8
 /-- The longest payload a 24-bit length can declare. -/
 def maxPayload : Nat := 2 ^ 24 - 1
 
-/-- The longest payload a peer accepts until its SETTINGS say otherwise. -/
+/-- The longest payload a side accepts until its SETTINGS say otherwise. -/
 def defaultMaxFrameSize : Nat := 16384
 
 /-- The header for a payload of `n` bytes. -/
@@ -68,39 +68,46 @@ def header (h : FrameHeader) (n : Nat) : ByteArray :=
   ⟨#[(n / 65536 % 256).toUInt8, (n / 256 % 256).toUInt8, (n % 256).toUInt8, h.type, h.flags,
      (s >>> 24).toUInt8, (s >>> 16).toUInt8, (s >>> 8).toUInt8, s.toUInt8]⟩
 
-/-- Read a 9-byte header. -/
-def parseHeader (b : ByteArray) : Except FrameError (FrameHeader × Nat) :=
+/-- Read a 9-byte header, refusing a payload longer than `limit`. -/
+def parseHeader (limit : Nat) (b : ByteArray) : Except FrameError (FrameHeader × Nat) :=
   match b.data.toList with
   | [l0, l1, l2, t, f, s0, s1, s2, s3] =>
-    .ok ({ type := t, flags := f, rawStream := ofBE s0 s1 s2 s3 },
-      l0.toNat * 65536 + l1.toNat * 256 + l2.toNat)
+    let n := l0.toNat * 65536 + l1.toNat * 256 + l2.toNat
+    if limit < n then .error (.tooLarge n limit)
+    else .ok ({ type := t, flags := f, rawStream := ofBE s0 s1 s2 s3 }, n)
   | _ => .error (.lengthTooSmall b.size)
 
-/-- HTTP/2 framing. -/
-def framing : Framing FrameHeader where
+/-- HTTP/2 framing for a side that accepts payloads of at most `maxFrameSize` bytes, the value of
+its SETTINGS_MAX_FRAME_SIZE. A longer frame is an error as soon as its header arrives, before any
+of its payload is buffered (RFC 9113, section 4.2). -/
+def framingWithin (maxFrameSize : Nat) : Framing FrameHeader where
   headerSize := 9
-  maxPayload := maxPayload
+  maxPayload := min maxFrameSize maxPayload
   header := header
-  parseHeader := parseHeader
+  parseHeader := parseHeader (min maxFrameSize maxPayload)
   headerSize_pos := by decide
   size_header _ _ := rfl
   parseHeader_header h n hn := by
-    simp only [maxPayload] at hn
+    have hn' : n ≤ maxPayload := Nat.le_trans hn (Nat.min_le_right _ _)
+    simp only [maxPayload] at hn'
     simp only [parseHeader, header, List.toList_toArray, ofBE_be32, Nat.toUInt8,
       UInt8.toNat_ofNat']
-    congr
-    omega
+    have hdec :
+        n / 65536 % 256 % 2 ^ 8 * 65536 + n / 256 % 256 % 2 ^ 8 * 256 + n % 256 % 2 ^ 8 = n := by
+      omega
+    simp only [hdec, Nat.not_lt.mpr hn, ↓reduceIte]
   le_of_parseHeader b h n hp := by
     simp only [parseHeader] at hp
     split at hp
+    · split at hp
+      · cases hp
+      · cases hp; omega
     · cases hp
-      rename_i l0 l1 l2 _ _ _ _ _ _ _
-      have := l0.toNat_lt
-      have := l1.toNat_lt
-      have := l2.toNat_lt
-      simp only [maxPayload]
-      omega
-    · cases hp
+
+/-- HTTP/2 framing for what levitate reads. It sends no SETTINGS_MAX_FRAME_SIZE, so the size it
+advertises is the default, and a peer that sends a longer frame has broken the protocol. A client
+that advertises a larger size must read with `framingWithin` of that size. -/
+def framing : Framing FrameHeader := framingWithin defaultMaxFrameSize
 
 /-- The bytes a client sends before its first frame. -/
 def preface : ByteArray := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".toUTF8

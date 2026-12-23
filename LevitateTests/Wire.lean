@@ -314,8 +314,32 @@ def http2 : TestM Unit := do
     (bytes [3, 97, 98, 99, 0, 0, 0])).toOption.map (·.data.toList)) (some [97, 98, 99])
   check "padding beyond the payload"
     ((Http2.dataPayload { type := 0, flags := 8, rawStream := 1 } (bytes [10, 97])) matches .error _)
-  checkEq "frame longer than the limit"
-    (errorOf (Http2.framing.step (bytes [0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 1]))) none
+  -- A frame above the size levitate advertises is refused from its header alone: nothing of
+  -- its payload has to arrive first.
+  check "frame of the advertised size is awaited"
+    (isNeedMore (Http2.framing.step (bytes [0, 0x40, 0, 0, 0, 0, 0, 0, 1])))
+  checkEq "frame above the advertised size"
+    (errorOf (Http2.framing.step (bytes [0, 0x40, 1, 0, 0, 0, 0, 0, 1])))
+    (some (.tooLarge 16385 16384))
+  checkEq "frame of the longest declarable size"
+    (errorOf (Http2.framing.step (bytes [0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 1])))
+    (some (.tooLarge 16777215 16384))
+  let full := Http2.frame Http2.data 0 1 (payload.extract 0 16384)
+  checkEq "frame of the advertised size is read"
+    ((frameOf (Http2.framing.step full)).map fun (_, p, r) => (p.size, r.size)) (some (16384, 0))
+  checkEq "encoding above the advertised size"
+    (match Http2.framing.encode { type := 0, flags := 0, rawStream := 1 } (payload.extract 0 16385) with
+      | .error e => some e
+      | .ok _ => none)
+    (some (.tooLarge 16385 16384))
+  -- A side that advertises a larger size reads up to that size and no further.
+  let wide := Http2.framingWithin 32768
+  check "larger advertised size is awaited"
+    (isNeedMore (wide.step (bytes [0, 0x80, 0, 0, 0, 0, 0, 0, 1])))
+  checkEq "frame above a larger advertised size"
+    (errorOf (wide.step (bytes [0, 0x80, 1, 0, 0, 0, 0, 0, 1]))) (some (.tooLarge 32769 32768))
+  checkEq "advertised size above what a length can declare"
+    (Http2.framingWithin (2 ^ 30)).maxPayload Http2.maxPayload
 
 /-- Bytes written in hex. -/
 private def hex (s : String) : ByteArray := Id.run do
