@@ -151,10 +151,69 @@ def client : TestM Unit := do
     (some (some "protocol: unexpected reply: GetValue in reply to QueryType",
            some "invalid state: lockdown client used after a failed request"))
 
+/-- Serve one usbmuxd connection for a fake device: the usual fake replies and, after `Connect`,
+lockdown answered by `respond` whatever the port. Each port connected to is added to `ports`, as
+usbmuxd is sent it. -/
+private partial def serveDevice (ports : IO.Ref (Array Nat)) (respond : Responder)
+    (client : Domino.Socket.Client) : Async Unit := do
+  let stream ← Stream.ofSocket (Socket.ofDomino client)
+  let rec loop : LevitateM Unit := do
+    let (h, payload) ← stream.readFrame Wire.Usbmux.framing
+    let p ← liftExcept (Wire.Usbmux.decodeReply h payload)
+    if messageType p == "Connect" then
+      ports.modify (·.push ((p.getAs? (α := Nat) "PortNumber").toOption.getD 0))
+      stream.send (frame h.tag (result 0))
+      serveStream stream respond
+    else
+      if let some b := LevitateTests.Usbmux.goodResponder h p then stream.send b
+      loop
+  discard loop.run
+
+/-- A fake lockdown that answers `StartService` with `fields`. -/
+private def serviceResponder (fields : Array (String × Plist)) : Responder := fun p =>
+  if requestName p == "StartService" then some (reply p fields) else goodResponder p
+
+/-- Start a session through the fake usbmuxd at `path`, start a service in it, and ask the
+service what it is. -/
+private def useService (path : System.FilePath) : LevitateM String := do
+  let config : Config :=
+    { timeoutMs := 300, allowPlaintextSession := true,
+      usbmux := { socketPath := path, timeoutMs := 300 } }
+  let plain ← Client.connect none config
+  let session ← try plain.startSession record catch e => plain.close; throw e
+  try
+    let service ← session.startService "com.apple.test"
+    try
+      (← Client.ofStream config session.udid service).queryType
+    finally
+      service.close
+  finally
+    session.close
+
+/-- Services started in a session. -/
+def services : TestM Unit := do
+  let ports ← IO.mkRef #[]
+  let r ← withServer (serveDevice ports (serviceResponder #[("Port", .int 1234)])) fun path =>
+    runM (useService path)
+  checkEq "a started service is connected to" r.toOption (some "com.apple.mobile.lockdown")
+  checkEq "the service is reached on the port lockdown gave" (← ports.get)
+    #[Port.lockdown.toWire.toNat, (Port.toWire ⟨1234⟩).toNat]
+  let ports ← IO.mkRef #[]
+  let r ← withServer (serveDevice ports (serviceResponder #[("Error", .string "InvalidService")]))
+    fun path => runM (useService path)
+  checkEq "a service lockdown refuses" (errOf r) (some "lockdown: InvalidService")
+  let r ← withServer (serveDevice ports (serviceResponder #[("Port", .int 0)])) fun path =>
+    runM (useService path)
+  checkEq "a service on no port" (errOf r)
+    (some "protocol: unexpected reply: Port: 0 is not a port")
+  checkEq "a refused service is not connected to" (← ports.get)
+    #[Port.lockdown.toWire.toNat, Port.lockdown.toWire.toNat]
+
 /-- All lockdown tests. -/
 def all : TestM Unit := do
   pairRecords
   client
+  services
 
 end LevitateTests.Lockdown
 

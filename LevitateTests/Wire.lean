@@ -187,6 +187,20 @@ def lockdown : TestM Unit := do
      <key>EnableSessionSSL</key><true/>")
   checkEq "start session" (ss.bind Lockdown.decodeStartSession).toOption
     (some { sessionId := "S", enableSSL := true })
+  checkEq "startService names the service"
+    (((Lockdown.Request.startService "com.apple.afc").toPlist "test").getAs? (α := String) "Service").toOption
+    (some "com.apple.afc")
+  let started (body : String) := (Lockdown.decodeReply (.startService "s") (reply
+    s!"<key>Request</key><string>StartService</string>{body}")).bind Lockdown.decodeStartService
+  checkEq "start service" (started "<key>Port</key><integer>49152</integer>").toOption
+    (some { port := ⟨49152⟩, enableSSL := false })
+  checkEq "start service with TLS"
+    (started "<key>Port</key><integer>49152</integer><key>EnableServiceSSL</key><true/>").toOption
+    (some { port := ⟨49152⟩, enableSSL := true })
+  for port in [0, 65536] do
+    checkEq s!"start service on port {port}" (errOf (started s!"<key>Port</key><integer>{port}</integer>"))
+      (some s!"protocol: unexpected reply: Port: {port} is not a port")
+  check "start service without a port" (errOf (started "")).isSome
   let gv := Lockdown.decodeReply (.getValue none none) (reply
     "<key>Request</key><string>GetValue</string><key>Value</key><dict>
      <key>DeviceName</key><string>Test Phone</string><key>ProductVersion</key><string>18.2</string>
