@@ -357,6 +357,40 @@ def referenceFixtures : TestM Unit := do
   same "reference: WINDOW_UPDATE" (.ok (Http2.windowUpdateFrame 0 983041)) "000004080000000000000f0001"
   same "reference: HEADERS" (.ok (Http2.headersFrame 1)) "000000010400000001"
   same "reference: DATA" (.ok (Http2.dataFrames 3 "abc".toUTF8 16384)) "000003000000000003616263"
+  -- RSD's handshake request is the dictionary of the client handshake above.
+  same "reference: RSD handshake request" (msg 0x101 1 (some (Rsd.handshakeRequest
+      ⟨(List.replicate 16 (0xab : UInt8)).toArray⟩))).encode
+    "920bb02901010000f0000000000000000100000000000000423713420500000000f00000e0000000050000004d6573736167655479706500009000000a00000048616e647368616b650000004d6573736167696e6750726f746f636f6c56657273696f6e0000000000400000070000000000000050726f70657274696573000000f000004c0000000200000052656d6f746558504356657273696f6e466c61677300000000400000060000000000000153656e73697469766550726f7065727469657356697369626c650000002000000100000053657276696365730000000000f000000400000000000000555549440000000000a00000abababababababababababababababab"
+
+/-- Reading RSD's service directory. -/
+def rsd : TestM Unit := do
+  checkEq "RSD port from a string" (Rsd.port? (.string "61044")) (some 61044)
+  checkEq "RSD port from an integer" (Rsd.port? (.uint64 61044)) (some 61044)
+  checkEq "RSD port zero" (Rsd.port? (.string "0")) none
+  checkEq "RSD port too large" (Rsd.port? (.uint64 65536)) none
+  checkEq "RSD port not a number" (Rsd.port? (.string "61x")) none
+  let entry (port : Xpc.Value) (props : Array (String × Xpc.Value)) : Xpc.Value :=
+    .dict #[("Port", port), ("Entitlement", .string "ent"), ("Properties", .dict props)]
+  let v : Xpc.Value := .dict #[
+    ("MessageType", .string "Handshake"),
+    ("Properties", .dict #[("UniqueDeviceID", .string "FAKE"), ("OSVersion", .uint64 27)]),
+    ("Services", .dict #[
+      ("shim", entry (.string "61001") #[]),
+      ("xpc", entry (.uint64 61002) #[("UsesRemoteXPC", .bool true)]),
+      ("zero", entry (.string "0") #[]),
+      ("noport", .dict #[]),
+      ("notdict", .string "x")])]
+  let d := Rsd.decodeDirectory v
+  checkEq "RSD directory: services read in order" (d.toOption.map fun d =>
+      d.services.map fun s => (s.name, s.port, s.entitlement, s.usesRemoteXpc))
+    (some #[("shim", 61001, some "ent", false), ("xpc", 61002, some "ent", true)])
+  checkEq "RSD directory: unreadable entries are skipped by name" (d.toOption.map (·.skipped))
+    (some #["zero", "noport", "notdict"])
+  checkEq "RSD directory: string properties" (d.toOption.map fun d =>
+    (d.property? "UniqueDeviceID", d.property? "OSVersion", (d.find? "xpc").map (·.port)))
+    (some (some "FAKE", none, some 61002))
+  check "RSD directory: no Services is an error"
+    (Rsd.decodeDirectory (.dict #[("MessageType", .string "Handshake")]) matches .error _)
 
 /-- XPC messages and values. -/
 def xpc : TestM Unit := do
@@ -445,5 +479,6 @@ def all : TestM Unit := do
   http2
   xpc
   referenceFixtures
+  rsd
 
 end LevitateTests.Wire

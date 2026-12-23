@@ -6,7 +6,8 @@ device properties.
 
 ## Layout
 
-- `Levitate.Wire`: pure usbmux and lockdown codecs, with proofs about framing.
+- `Levitate.Wire`: pure codecs for usbmux, lockdown, CDTunnel, HTTP/2, XPC and RSD, with proofs
+  about framing.
 - `Levitate.Socket`: a byte stream that services read and write without knowing what carries it,
   as a record of operations: see [ADR 0006](docs/adr/0006-a-socket-is-a-record.md).
 - `Levitate.Usbmux`: the usbmuxd client, connections tunnelled through it, and listeners for
