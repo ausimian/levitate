@@ -36,7 +36,7 @@ abbrev Responder := Header → Plist → Option ByteArray
 
 /-- Serve one usbmuxd connection, answering with `respond`. -/
 partial def serveClient (client : Domino.Socket.Client) (respond : Responder) : Async Unit := do
-  let stream ← Stream.ofSocket (Socket.of client)
+  let stream ← Stream.ofSocket (Socket.ofDomino client)
   let rec loop : LevitateM Unit := do
     let (h, payload) ← stream.readFrame framing
     let p ← liftExcept (decodeReply h payload)

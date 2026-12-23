@@ -59,7 +59,7 @@ def «open» (config : Config := {}) : LevitateM Client := do
       socket.close
       -- The first line only: the rest names a file, which is empty for a socket.
       throw (.usbmuxdUnreachable config.socketPath.toString ((toString e).splitOn "\n").head!)
-  return { config, socket, stream := ← Stream.ofSocket (Socket.of socket), nextTag := ← IO.mkRef 1,
+  return { config, socket, stream := ← Stream.ofSocket (Socket.ofDomino socket), nextTag := ← IO.mkRef 1,
            retired := ← IO.mkRef none }
 
 /-- The `retired` reasons under which the socket belongs to something else. -/
