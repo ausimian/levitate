@@ -11,9 +11,10 @@ connection tunnelled through usbmuxd, a TLS session over another socket, a TCP c
 Lean's standard library, or one from a user-mode stack through a tunnel. A service written over
 a `Socket` runs over any of them.
 
-Any `Culvert.Transport` can be made a socket, and a socket is itself a `Culvert.Transport`, so
-TLS can run over any socket and the TLS session is a socket again. Layers nest: a service on a
-device can run over TLS, over a TCP connection, over a tunnel that is itself TLS over a usbmuxd
+A socket is made from its carrier by a function that fills in the record, such as `ofDomino`.
+A socket is itself a `Culvert.Transport`, the only instance of that class levitate needs, so TLS
+can run over any socket and the TLS session is a socket again. Layers nest: a service on a device
+can run over TLS, over a TCP connection, over a tunnel that is itself TLS over a usbmuxd
 connection.
 
 A socket is a record of its operations rather than a type class, so that what carries it does
@@ -30,20 +31,6 @@ public section
 namespace Levitate
 
 open Std.Async
-
-/-- culvert can run TLS over a Unix domain socket from domino. -/
-instance : Culvert.Transport Domino.Socket.Client where
-  recv? := Domino.Socket.Client.recv?
-  sendAll := Domino.Socket.Client.sendAll
-  shutdown := Domino.Socket.Client.shutdown
-  close := Domino.Socket.Client.close
-
-/-- A TLS session can carry another TLS session. -/
-instance {α : Type} : Culvert.Transport (Culvert.Stream α) where
-  recv? := Culvert.Stream.recv?
-  sendAll := Culvert.Stream.sendAll
-  shutdown := Culvert.Stream.shutdown
-  close := Culvert.Stream.close
 
 /-- A reliable, ordered byte stream, whatever carries it. It supports one read and one write in
 flight, as `Culvert.Transport` does: a `recv?` and a selection on `recvSelector` are both reads,
@@ -65,27 +52,29 @@ structure Socket where
 
 namespace Socket
 
-/-- A socket over any transport culvert can use. `Culvert.Transport` has no selector, so the
-transport's own is given beside it. -/
-def of {α : Type} [Culvert.Transport α] (t : α)
-    (recvSelector : UInt64 → Selector (Option ByteArray)) : Socket where
-  recv? := Culvert.Transport.recv? t
-  recvSelector := recvSelector
-  sendAll := Culvert.Transport.sendAll t
-  shutdown := Culvert.Transport.shutdown t
-  close := Culvert.Transport.close t
-
 /-- A socket over a Unix domain socket from domino. -/
-def ofDomino (c : Domino.Socket.Client) : Socket :=
-  .of c c.recvSelector
+def ofDomino (c : Domino.Socket.Client) : Socket where
+  recv? := c.recv?
+  recvSelector := c.recvSelector
+  sendAll := c.sendAll
+  shutdown := c.shutdown
+  close := c.close
 
 /-- A socket over a TCP connection from Lean's standard library. -/
-def ofTcp (c : TCP.Socket.Client) : Socket :=
-  .of c c.recvSelector
+def ofTcp (c : TCP.Socket.Client) : Socket where
+  recv? := c.recv?
+  recvSelector := c.recvSelector
+  sendAll := c.sendAll
+  shutdown := c.shutdown
+  close := c.close
 
 /-- A socket over a TLS session, whatever carries the session. -/
-def ofTls {α : Type} (s : Culvert.Stream α) : Socket :=
-  .of s s.recvSelector
+def ofTls {α : Type} (s : Culvert.Stream α) : Socket where
+  recv? := s.recv?
+  recvSelector := s.recvSelector
+  sendAll := s.sendAll
+  shutdown := s.shutdown
+  close := s.close
 
 /-- Send one buffer. -/
 def send (s : Socket) (bytes : ByteArray) : Async Unit :=

@@ -28,14 +28,29 @@ turned back into what it was made from. Code that needs the carrier,
 such as the usbmuxd client closing its own domino socket, keeps it
 beside the socket.
 
-## Where the selector comes from
+## How a socket is made, and the one instance
 
-`Socket.of` builds a socket from any `Culvert.Transport`, but that class
-has no selector, so `of` takes the transport's own `recvSelector` as an
-argument. `ofDomino`, `ofTcp` and `ofTls` supply it for the carriers
-levitate knows. A carrier with no selector of its own cannot be made a
-socket by running `recv?` in a task instead: a selection that lost would
-have consumed bytes, and `recvSelector` promises it does not.
+A socket is made from its carrier by a function that fills in the
+record: `ofDomino`, `ofTcp` and `ofTls`, each five fields. A new carrier
+needs one more such function and nothing else. That matters for a
+carrier levitate's libraries cannot import, such as a user-mode stack
+that is not written with the module system: its function can live in a
+small library beside it.
+
+There is no `Socket.of` that builds a socket from any
+`Culvert.Transport`. An earlier draft had one, and with it instances of
+that class for `Domino.Socket.Client` and `Culvert.Stream`, which were
+orphans: levitate owns neither the class nor the types. They existed
+only to feed `of`. Moving them to culvert would have made culvert depend
+on domino, and the class has no selector, so `of` needed the carrier's
+`recvSelector` passed beside it anyway. levitate only ever gives culvert
+a `Socket`, so the one instance it needs is `Culvert.Transport Socket`,
+which is not an orphan. `Culvert.Transport` stays in culvert as what
+culvert asks of its carrier, and culvert and domino stay independent.
+
+A carrier with no selector of its own cannot be made a socket by running
+`recv?` in a task instead: a selection that lost would have consumed
+bytes, and `recvSelector` promises it does not.
 
 A `Socket` is a `Culvert.Transport`, so TLS runs over any socket. It has
 the operations of `Std.Http.Transport` as well, selector included, but
@@ -51,8 +66,15 @@ first serves HTTP over a socket decides that where the carrier is known.
 - A type class with the carrier as a parameter of every client: rejected
   for the reasons above.
 - An existential `⟨α, Culvert.Transport α, α⟩`: the same erasure, but it
-  cannot carry a selector without changing culvert's class, and a fake
-  needs a type and an instance where a record needs only a value.
-- Adding `recvSelector` to `Culvert.Transport`: it would let `of` take
-  one argument, but it breaks every implementer of the class for the
-  sake of a caller that can pass the selector itself.
+  cannot carry a selector without changing culvert's class, it needs an
+  instance for every carrier, and a fake needs a type and an instance
+  where a record needs only a value.
+- A shared package holding only the transport class, which culvert,
+  domino and others would depend on and give instances to: a new
+  repository and a pin to bump in each, for instances nothing needs
+  while levitate is the only one joining these carriers to TLS. Worth
+  revisiting if something else wants TLS directly over a domino socket.
+- `Std.Http.Transport` as the shared class: its contract is weaker than
+  culvert needs (`close` and `shutdown` default to doing nothing, and
+  `recv` may give `none` when no data is available), and it is still
+  changing between Lean releases.
