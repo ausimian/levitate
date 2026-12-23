@@ -186,42 +186,73 @@ def get? (v : Value) (key : String) : Option Value :=
   | .dict entries => (entries.find? (·.1 == key)).map (·.2)
   | _ => none
 
-/-- Zero bytes to pad `n` bytes to a multiple of four. -/
-def padding (n : Nat) : List UInt8 := List.replicate ((4 - n % 4) % 4) 0
+/-- How many zero bytes pad `n` bytes to a multiple of four. -/
+def padding (n : Nat) : Nat := (4 - n % 4) % 4
 
-/-- A NUL-terminated string, padded. -/
-private def cString (s : String) : Except String (List UInt8) := do
+/-- `out` then the bytes of `x`, least significant first. -/
+private def push32 (out : ByteArray) (x : UInt32) : ByteArray :=
+  (((out.push x.toUInt8).push (x >>> 8).toUInt8).push (x >>> 16).toUInt8).push (x >>> 24).toUInt8
+
+/-- `out` then the bytes of `x`, least significant first. -/
+private def push64 (out : ByteArray) (x : UInt64) : ByteArray :=
+  push32 (push32 out x.toUInt32) (x >>> 32).toUInt32
+
+/-- `out` then `n` zero bytes. -/
+private def pushZeros (out : ByteArray) : Nat → ByteArray
+  | 0 => out
+  | n + 1 => pushZeros (out.push 0) n
+
+/-- `out` with the four bytes at `pos` replaced by those of `x`, least significant first. -/
+private def set32 (out : ByteArray) (pos : Nat) (x : UInt32) : ByteArray :=
+  (((out.set! pos x.toUInt8).set! (pos + 1) (x >>> 8).toUInt8).set! (pos + 2)
+    (x >>> 16).toUInt8).set! (pos + 3) (x >>> 24).toUInt8
+
+/-- `out` then a NUL-terminated string, padded. -/
+private def pushCString (out : ByteArray) (s : String) : Except String ByteArray := do
   if s.any (· == '\x00') then throw s!"XPC string with a NUL: {s.quote}"
-  let b := s.toUTF8.data.toList ++ [0]
-  return b ++ padding b.length
+  return pushZeros ((out ++ s.toUTF8).push 0) (padding (s.utf8ByteSize + 1))
 
-/-- The bytes of a value. -/
-def encode : Nat → Value → Except String (List UInt8)
+/-- `out` then the bytes of a value. Appending to one buffer keeps encoding linear in the size of
+the value: a large `data` value is copied once, not built a byte at a time. An array or a
+dictionary gives its byte length before its elements, so the length is written as zero and set
+once the elements are in place. -/
+def encodeInto (out : ByteArray) : Nat → Value → Except String ByteArray
   | 0, _ => throw "XPC value nested too deeply"
-  | _ + 1, .null => return le32 typeNull
-  | _ + 1, .bool b => return le32 typeBool ++ [if b then 1 else 0, 0, 0, 0]
-  | _ + 1, .int64 n => return le32 typeInt64 ++ le64 n.toUInt64
-  | _ + 1, .uint64 n => return le32 typeUInt64 ++ le64 n
-  | _ + 1, .double f => return le32 typeDouble ++ le64 f.toBits
-  | _ + 1, .date ns => return le32 typeDate ++ le64 ns.toUInt64
+  | _ + 1, .null => return push32 out typeNull
+  | _ + 1, .bool b => return push32 (push32 out typeBool) (if b then 1 else 0)
+  | _ + 1, .int64 n => return push64 (push32 out typeInt64) n.toUInt64
+  | _ + 1, .uint64 n => return push64 (push32 out typeUInt64) n
+  | _ + 1, .double f => return push64 (push32 out typeDouble) f.toBits
+  | _ + 1, .date ns => return push64 (push32 out typeDate) ns.toUInt64
   | _ + 1, .data b =>
-    return le32 typeData ++ le32 b.size.toUInt32 ++ b.data.toList ++ padding b.size
-  | _ + 1, .string s => do
-    let c ← cString s
-    return le32 typeString ++ le32 (s.utf8ByteSize + 1).toUInt32 ++ c
+    return pushZeros (push32 (push32 out typeData) b.size.toUInt32 ++ b) (padding b.size)
+  | _ + 1, .string s =>
+    pushCString (push32 (push32 out typeString) (s.utf8ByteSize + 1).toUInt32) s
   | _ + 1, .uuid b => do
     unless b.size == 16 do throw s!"XPC UUID of {b.size} bytes"
-    return le32 typeUuid ++ b.data.toList
+    return push32 out typeUuid ++ b
   | d + 1, .array xs => do
-    let items ← xs.toList.mapM (encode d)
-    let body := items.flatten
-    return le32 typeArray ++ le32 body.length.toUInt32 ++ le32 xs.size.toUInt32 ++ body
+    let lengthAt := out.size + 4
+    let mut out := push32 (push32 (push32 out typeArray) 0) xs.size.toUInt32
+    let start := out.size
+    for x in xs do
+      out ← encodeInto out d x
+    -- An array's length counts its elements only.
+    return set32 out lengthAt (out.size - start).toUInt32
   | d + 1, .dict entries => do
-    let items ← entries.toList.mapM fun (k, v) => return (← cString k) ++ (← encode d v)
-    let body := items.flatten
-    return le32 typeDict ++ le32 (body.length + 4).toUInt32 ++ le32 entries.size.toUInt32 ++ body
-  | d + 1, .fileTransfer id inner => do
-    return le32 typeFileTransfer ++ le64 id ++ (← encode d inner)
+    let lengthAt := out.size + 4
+    let mut out := push32 (push32 (push32 out typeDict) 0) entries.size.toUInt32
+    let start := out.size
+    for (k, v) in entries do
+      out ← encodeInto (← pushCString out k) d v
+    -- A dictionary's length counts its entries and the four bytes of their count.
+    return set32 out lengthAt (out.size - start + 4).toUInt32
+  | d + 1, .fileTransfer id inner =>
+    encodeInto (push64 (push32 out typeFileTransfer) id) d inner
+
+/-- The bytes of a value nested at most `depth` deep. -/
+def encode (depth : Nat) (v : Value) : Except String ByteArray :=
+  encodeInto .empty depth v
 
 /-- A reader over a byte array: the position of the next byte. -/
 abbrev Reader := StateT Nat (Except String)
@@ -245,7 +276,7 @@ private def u64 (b : ByteArray) : Reader UInt64 := do
 
 /-- Skip the padding after `n` bytes. -/
 private def pad (b : ByteArray) (n : Nat) : Reader Unit :=
-  discard (take b ((4 - n % 4) % 4))
+  discard (take b (padding n))
 
 /-- Take a NUL-terminated, padded string. -/
 private def cStr (b : ByteArray) : Reader String := do
@@ -345,9 +376,9 @@ structure Message where
 /-- The bytes of a message. -/
 def Message.encode (m : Message) : Except String ByteArray := do
   let body ← match m.body with
-    | none => pure []
-    | some v => pure (le32 objectMagic ++ le32 objectVersion ++ (← v.encode maxDepth))
-  (framing.encode { flags := m.flags, messageId := m.messageId } ⟨body.toArray⟩).mapError
+    | none => pure .empty
+    | some v => v.encodeInto (Value.push32 (Value.push32 .empty objectMagic) objectVersion) maxDepth
+  (framing.encode { flags := m.flags, messageId := m.messageId } body).mapError
     fun e => s!"XPC message: {repr e}"
 
 /-- Read a message from a wrapper frame. -/

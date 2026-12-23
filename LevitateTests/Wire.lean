@@ -418,6 +418,38 @@ def xpc : TestM Unit := do
   checkEq "XPC values round-trip" (back.toOption.map fun m => (m.flags, m.messageId,
     m.body.map (·.render))) (some ((0x10101 : UInt32), (9 : UInt64), some rich.render))
   checkEq "XPC lookup" ((rich.get? "s").map (·.render)) (some "\"héllo\"")
+  -- `render` shows `data` by its size alone, so compare the bytes themselves, at each amount
+  -- of padding and at a size where encoding a byte at a time would be slow.
+  checkEq "XPC data bytes" (((Xpc.Value.data (bytes [1, 2, 3])).encode 1).toOption.map
+    (·.data.toList)) (some [0, 0x80, 0, 0, 3, 0, 0, 0, 1, 2, 3, 0])
+  let framed (v : Xpc.Value) : Except String (Xpc.Value × Nat) := do
+    let bytes ← ({ flags := 1, messageId := 0, body := some v } : Xpc.Message).encode
+    let .ok (.frame h payload rest) := Xpc.framing.step bytes | throw "not one frame"
+    unless rest.isEmpty do throw "bytes after the frame"
+    let some back := (← Xpc.Message.decode h payload).body | throw "no body"
+    return (back, payload.size)
+  for n in [0, 1, 2, 3, 4, 5, 1048577] do
+    let b := ByteArray.mk ((Array.range n).map (·.toUInt8))
+    let ok := match framed (.dict #[("d", .data b), ("after", .uint64 7)]) with
+      | .ok (back, size) =>
+        (match back.get? "d", back.get? "after" with
+          | some (.data b'), some (.uint64 k) => b'.data == b.data && k == 7
+          | _, _ => false) &&
+        -- The object header, the dictionary's header, `d`, the data's header and its padded
+        -- bytes, `after` and the integer.
+        size == 8 + 12 + 4 + 8 + (n + 3) / 4 * 4 + 8 + 12
+      | .error _ => false
+    check s!"XPC data of {n} bytes round-trips" ok
+  -- An array's length counts its elements; a dictionary's counts its entries and their count.
+  checkEq "XPC nested lengths" (((Xpc.Value.array #[.dict #[("k", .array #[.null])], .null]).encode
+      4).toOption.map (·.data.toList)) (some [
+    0, 0xe0, 0, 0, 0x24, 0, 0, 0, 2, 0, 0, 0,
+    0, 0xf0, 0, 0, 0x18, 0, 0, 0, 1, 0, 0, 0,
+    0x6b, 0, 0, 0, 0, 0xe0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0x10, 0, 0,
+    0, 0x10, 0, 0])
+  checkEq "XPC values append to what is already encoded"
+    ((Xpc.Value.encodeInto (bytes [9, 9]) 1 (.bool true)).toOption.map (·.data.toList))
+    (some [9, 9, 0, 0x20, 0, 0, 1, 0, 0, 0])
   let nulKey : Xpc.Message :=
     { flags := 1, messageId := 0, body := some (.dict #[("a" ++ "\x00" ++ "b", .null)]) }
   check "XPC key with a NUL" (nulKey.encode matches .error _)
